@@ -95,6 +95,7 @@ class BotComputrabajo(BotBase, WizardApplyMixin):
         max_scan_per_keyword: int = 6,
         filter_config: Optional[dict] = None,
         postulaciones_csv: Optional[str] = None,
+        profile: Optional[dict] = None,
     ):
         super().__init__(
             driver,
@@ -103,6 +104,7 @@ class BotComputrabajo(BotBase, WizardApplyMixin):
             max_scan_per_keyword=max_scan_per_keyword,
             filter_config=filter_config,
             postulaciones_csv=postulaciones_csv,
+            profile=profile,
         )
 
     # ─────────────────────────────────────────────
@@ -176,6 +178,9 @@ class BotComputrabajo(BotBase, WizardApplyMixin):
 
                     if not self._click_card(oi, title):
                         print(f"[{self.sitio}] No se pudo abrir card: {title}")
+                        continue
+
+                    if not self._review_job(title, company, keyword, item.get("location") or ""):
                         continue
 
                     if self.apply_to_job(cv_path, oi=oi, title=title, company=company, keyword=keyword):
@@ -441,6 +446,14 @@ class BotComputrabajo(BotBase, WizardApplyMixin):
         except Exception as e:
             print(f"[{self.sitio}] Error verificando panel: {e}")
             return False
+
+    def _get_detail_text(self) -> str:
+        text = self.driver.execute_script(
+            "const p = document.querySelector(arguments[0]);"
+            "return p ? (p.innerText || '').slice(0, 20000) : '';",
+            DETAIL_SEL,
+        )
+        return text or ""
 
     def _has_apply_button(self):
         """Comprueba si el botón 'Postularme' es visible en el panel."""

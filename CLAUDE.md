@@ -18,6 +18,8 @@ chambaflow/
   driver.py              # antes utils.py: setup_driver, get_random_delay, log_postulacion, take_screenshot
   state.py               # antes search_session.py: rotación keywords, cuota diaria (sin cambios de lógica)
   filters.py             # RelevanceFilter — filtro de relevancia por título, ÚNICO (antes triplicado)
+  answers.py             # QuestionAnswerer — responde preguntas filtro de reclutadores (bloque `answers`)
+  analyzer.py            # JobAnalyzer — analiza la DESCRIPCIÓN contra `profile` (skills, años, inglés, modalidad, sueldo)
   browser_detect.py      # detect_os(), find_browser_path(), detect_available_browsers() (mac/Windows/Linux)
   bots/
     base.py              # BotBase (init común + self.relevance) y WizardApplyMixin (helpers de formulario)
@@ -91,6 +93,25 @@ Cada bot comparte la misma interfaz pública: `search_and_apply(keyword, cv_path
 3. Si el título contiene algún `include_tech_terms` → aceptar.
 4. Fallback: comparar tokens de la keyword de búsqueda (ignorando `keyword_ignore_tokens`) contra el título.
 
+## Análisis de descripción (`chambaflow/analyzer.py::JobAnalyzer`)
+
+Segunda capa tras `RelevanceFilter`: con la vacante ya abierta, `BotBase._review_job()` lee el texto del panel (`_get_detail_text()`, sobreescrito por cada bot) y lo pasa a `JobAnalyzer.analyze()`. Decide por: score = skills del perfil encontradas − 2×dealbreakers ≥ `min_score`; años pedidos (solo números junto a "experiencia", ≤12, rango toma el mínimo) ≤ `years_experience + years_tolerance`; nivel de inglés; modalidad; ciudad (ignorada si la vacante es remota y el perfil acepta remoto); sueldo máximo ≥ `min_salary`. Sin descripción legible (<80 chars) decide solo por título salvo `require_description: true`.
+
+- `profile.mode`: `analizar` (nunca postula, solo registra), `revisar` (pregunta s/N en consola — no usar con `scheduler`), `auto`.
+- Cada decisión se escribe en `analisis.csv` (gitignored), excepto en dry-run.
+- `profile.enabled: false` o sin bloque `profile` = comportamiento anterior (solo título).
+- OCC: el texto sale de `#job-detail-container .box_detail` visible (el primer `[apply-btn]` del DOM es el del panel móvil, no sirve para ubicar el panel). Selectores de Computrabajo (`DETAIL_SEL`) e Indeed (`#jobDescriptionText`) sin verificar en sesión real.
+- `dry_run` de OCC retorna antes de escanear: para calibrar el análisis usar `mode: analizar`, no `--dry-run`.
+
+## Preguntas filtro de OCC (`chambaflow/answers.py` + `BotOCC._handle_conversational_kq`)
+
+Algunas vacantes abren tras "Postularme" un modal conversacional (`#kq-conversational[data-kq-variant=conversational]`, HTML servido por `candidato.occ.com.mx/apply/killerquestionsrequirement`). Cada pregunta es `[data-kq-question-id]` con `data-kq-type` `open` (textarea `#user_answer` + `[data-kq-send]`) o `closed` (clic en `[data-kq-option]`); el texto se "teclea" animado (comparar `innerText` con `data-full-text`). Las mismas preguntas vienen en JSON en `#hd_killerquestions` del panel (`t`, `lt` 1=abierta/2=cerrada, `cql[].an`).
+
+- `QuestionAnswerer.answer(pregunta, opciones)` decide con el bloque `answers` de config.yaml: salario, inglés, título/cédula, disponibilidad, años y nivel por skill (con varias skills usa el MÍNIMO de años; nunca elige "experto"), `lacks` (tecnologías que no maneja → "No"/mínimo), `custom` (regex → respuesta, gana a todo).
+- Se calculan TODAS las respuestas antes de contestar la primera; si alguna da `None` se cierra el modal sin enviar, se omite la vacante y la pregunta va a `preguntas_pendientes.csv`. Respuestas enviadas → `respuestas_kq.csv`.
+- Opciones descriptivas largas sin años ("Optimización avanzada mediante...") devuelven `None` a propósito: no hay forma honesta de elegir sin inflar.
+- Tras contestar, OCC envía la postulación solo; `apply_to_job` confirma con `_wait_applied()` antes de buscar botón de envío.
+
 ## Dedupe / anti-doble-postulación
 
 `BotOCC` normaliza título+empresa (`_normalize_signature`, quita acentos/espacios) y guarda firmas ya aplicadas en `state` (compartido vía `chambaflow_state.yaml`) para no repetir vacantes entre corridas (`_is_duplicate_recent`). Solo OCC lo hace. Computrabajo/Indeed detectan "ya aplicado" leyendo el panel (`_already_applied_panel` / equivalente) en vez de firma persistida.
@@ -108,7 +129,7 @@ Cada bot comparte la misma interfaz pública: `search_and_apply(keyword, cv_path
 - `chambaflow/bots/base.py::WizardApplyMixin._capture_apply_failure_debug` nombra logs/screenshots vía `self.sitio.lower()` (`"computrabajo_apply_failures.log"`, `"indeed_apply_failures.log"`) — si se cambia `sitio` en una subclase, cambian esos nombres de archivo.
 - `chambaflow/browser_detect.py` solo detecta binarios instalados (para informar en pantalla vía `print_browser_status()`); NO cambia `config.yaml` ni fuerza el `browser` a usar — es meramente informativo por decisión explícita.
 - `chambaflow/cli.py::print_welcome_banner()` elige entre wordmark ASCII completo (86 cols, con fondo de estrellas blancas vía `_render_on_starfield()`) o título compacto "ChambaFlow" según `console.size.width`, porque en terminales angostas (~80 cols, default en muchas consolas Windows) rich envolvía el wordmark carácter por carácter y salía ilegible. Si se edita el ASCII art, revalidar ambos anchos.
-- `tests/` (pytest) cubre solo lógica pura sin Selenium/red: `RelevanceFilter`, `chambaflow/state.py`, `chambaflow/browser_detect.py`, migración de CSV en `chambaflow/driver.py`, y `BotBase.is_logged_in()` (con un `FakeDriver` de prueba, sin navegador real). Los bots en sí (`bots/occ.py`, `computrabajo.py`, `indeed.py`) no tienen tests — dependen de DOM real y sesión logueada, no son mockeables sin falsificar demasiado.
+- `tests/` (pytest) cubre solo lógica pura sin Selenium/red: `RelevanceFilter`, `JobAnalyzer`, `chambaflow/state.py`, `chambaflow/browser_detect.py`, migración de CSV en `chambaflow/driver.py`, y `BotBase.is_logged_in()` (con un `FakeDriver` de prueba, sin navegador real). Los bots en sí (`bots/occ.py`, `computrabajo.py`, `indeed.py`) no tienen tests — dependen de DOM real y sesión logueada, no son mockeables sin falsificar demasiado.
 
 ## Comandos útiles
 

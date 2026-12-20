@@ -196,6 +196,7 @@ def run_once(config_path, sitios_override=None, dry_run=False, keyword_override=
     controlled_mode = config.get('controlled_mode', True)
     occ_max_scan_per_keyword = config.get('occ_max_scan_per_keyword', 6)
     occ_modal_cfg = config.get('occ_modal') or {}
+    profile_cfg = config.get('profile') or {}
     if not session_dir:
         session_dir = "session_data_chrome" if str(browser).lower() == "chrome" else "session_data_brave"
 
@@ -208,8 +209,9 @@ def run_once(config_path, sitios_override=None, dry_run=False, keyword_override=
 
     if not os.path.exists(cv_path):
         print(
-            f"⚠ No se encontró el CV en '{cv_path}' (clave 'cv_path' en config.yaml). "
-            f"El paso de subir CV va a fallar en cada postulación real."
+            f"ℹ No hay archivo en '{cv_path}' (clave 'cv_path'). No pasa nada si ya tienes tu CV "
+            f"cargado en el perfil de cada sitio — cv_path solo se usa como respaldo si un sitio "
+            f"exige subir uno nuevo y no ofrece reusar el que ya está en tu perfil."
         )
 
     if debugger_address and not debugger_is_available(debugger_address):
@@ -245,8 +247,10 @@ def run_once(config_path, sitios_override=None, dry_run=False, keyword_override=
                     max_scan_per_keyword=occ_max_scan_per_keyword,
                     filter_config=occ_filter,
                     postulaciones_csv=csv_log,
+                    profile=profile_cfg,
                     modal_config=occ_modal_cfg,
                     state=run_state,
+                    answers_config=config.get('answers') or {},
                 )
             )
         if 'computrabajo' in sitios:
@@ -259,6 +263,7 @@ def run_once(config_path, sitios_override=None, dry_run=False, keyword_override=
                     max_scan_per_keyword=occ_max_scan_per_keyword,
                     filter_config=ct_filter,
                     postulaciones_csv=csv_log,
+                    profile=profile_cfg,
                 )
             )
         if 'indeed' in sitios:
@@ -271,6 +276,7 @@ def run_once(config_path, sitios_override=None, dry_run=False, keyword_override=
                     max_scan_per_keyword=occ_max_scan_per_keyword,
                     filter_config=indeed_filter,
                     postulaciones_csv=csv_log,
+                    profile=profile_cfg,
                 )
             )
 

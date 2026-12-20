@@ -21,6 +21,7 @@ tu_cv.pdf
 postulaciones.csv
 postulaciones.csv.bak
 postulaciones_dryrun.csv
+analisis.csv
 chambaflow_state.yaml
 
 # Evidencia temporal
@@ -33,3 +34,5 @@ env/
 
 # Notas personales (no van al repo)
 NOTAS_PERSONALES.md
+respuestas_kq.csv
+preguntas_pendientes.csv

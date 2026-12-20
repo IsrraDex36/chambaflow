@@ -18,6 +18,7 @@ from typing import Any, Optional
 from selenium.webdriver.common.by import By
 
 from chambaflow.driver import get_random_delay, take_screenshot
+from chambaflow.analyzer import JobAnalyzer, log_analysis
 from chambaflow.filters import RelevanceFilter
 
 
@@ -40,6 +41,7 @@ class BotBase:
         max_scan_per_keyword: int = 6,
         filter_config: Optional[dict[str, Any]] = None,
         postulaciones_csv: Optional[str] = None,
+        profile: Optional[dict[str, Any]] = None,
     ):
         self.driver = driver
         self.dry_run = dry_run
@@ -48,9 +50,51 @@ class BotBase:
         self.search_url = ""
         self.postulaciones_csv = (postulaciones_csv or "").strip() or None
         self.relevance = RelevanceFilter(filter_config)
+        # Análisis de la descripción completa contra el perfil (chambaflow/analyzer.py).
+        self.analyzer = JobAnalyzer(profile)
 
     def _is_relevant(self, title, keyword_low):
         return self.relevance.is_relevant(title, keyword_low)
+
+    def _get_detail_text(self) -> str:
+        """Texto del panel de detalle de la vacante abierta. Cada bot lo sobreescribe."""
+        return ""
+
+    def _review_job(self, title, company="", keyword="", location="") -> bool:
+        """
+        Lee la descripción de la vacante abierta y decide si se postula.
+        Registra cada decisión en profile.log_csv (analisis.csv) para auditar.
+        Modos (profile.mode): auto | revisar (pregunta s/N) | analizar (nunca postula).
+        """
+        if not self.analyzer.enabled:
+            return True
+        try:
+            description = self._get_detail_text() or ""
+        except Exception as e:
+            print(f"[{self.sitio}] No se pudo leer la descripción: {e}")
+            description = ""
+
+        analysis = self.analyzer.analyze(title, description, location)
+        print(f"[{self.sitio}]   Análisis: {analysis.summary()}")
+        print(f"[{self.sitio}]   Razones: {'; '.join(analysis.reasons)}")
+
+        if not analysis.accept:
+            decision, go = "Descartada", False
+        elif self.analyzer.mode == "analizar":
+            decision, go = "Apta (solo análisis)", False
+        elif self.analyzer.mode == "revisar":
+            try:
+                ans = input(f"[{self.sitio}]   ¿Postular a '{title}' — {company}? [s/N]: ")
+            except EOFError:
+                ans = ""
+            go = ans.strip().lower() in ("s", "si", "sí", "y", "yes")
+            decision = "Aprobada manual" if go else "Rechazada manual"
+        else:
+            decision, go = "Apta", True
+
+        if not self.dry_run:
+            log_analysis(self.analyzer.log_csv, self.sitio, keyword, title, company, decision, analysis)
+        return go
 
     def is_logged_in(self) -> Optional[bool]:
         """

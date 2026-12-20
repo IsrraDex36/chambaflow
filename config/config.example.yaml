@@ -71,3 +71,21 @@ occ_modal:
 #     nombre: "Tu Nombre"
 #     apellido: "Tu Apellido"
 #     telefono: "5512345678"
+
+# Análisis de la descripción completa antes de postular (chambaflow/analyzer.py).
+# Cada vacante analizada queda en analisis.csv con decisión y razones.
+profile:
+  enabled: true
+  # analizar = nunca postula, solo registra (para calibrar) | revisar = pregunta s/N | auto
+  mode: analizar
+  min_score: 2             # cuántas de tus skills deben aparecer en la descripción
+  skills: ["react", "javascript|js", "typescript", "node|node.js|nodejs", "sql"]  # "|" = sinónimos
+  dealbreakers: ["java", "cobol"]   # cada uno encontrado resta 2 al score
+  years_experience: 2
+  years_tolerance: 1       # acepta vacantes que piden hasta 2+1 años
+  english_level: intermedio  # basico | intermedio | avanzado
+  modalities: ["remoto", "hibrido", "presencial"]
+  locations: []            # ej. ["puebla"]; solo aplica si la vacante no es remota
+  min_salary: 0            # mensual MXN, 0 = no filtrar
+  require_description: false
+  log_csv: analisis.csv

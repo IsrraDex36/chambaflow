@@ -95,6 +95,7 @@ class BotIndeed(BotBase, WizardApplyMixin):
         max_scan_per_keyword: int = 6,
         filter_config: Optional[dict] = None,
         postulaciones_csv: Optional[str] = None,
+        profile: Optional[dict] = None,
     ):
         super().__init__(
             driver,
@@ -103,6 +104,7 @@ class BotIndeed(BotBase, WizardApplyMixin):
             max_scan_per_keyword=max_scan_per_keyword,
             filter_config=filter_config,
             postulaciones_csv=postulaciones_csv,
+            profile=profile,
         )
         self.main_window = None
         self.contact = (filter_config or {}).get("contact", {})
@@ -185,6 +187,9 @@ class BotIndeed(BotBase, WizardApplyMixin):
                     # Verificar en el panel si es IndeedApply (no externa)
                     if self._is_external_apply():
                         print(f"[{self.sitio}] Saltada (apply externo en panel): {title}")
+                        continue
+
+                    if not self._review_job(title, company, keyword, item.get("location") or ""):
                         continue
 
                     if self.apply_to_job(cv_path, jk=jk, title=title, company=company, keyword=keyword):
@@ -376,6 +381,14 @@ class BotIndeed(BotBase, WizardApplyMixin):
     # ─────────────────────────────────────────────
     # VERIFICACIÓN TIPO DE APPLY EN PANEL
     # ─────────────────────────────────────────────
+
+    def _get_detail_text(self) -> str:
+        text = self.driver.execute_script(
+            "const p = document.querySelector('#jobDescriptionText')"
+            " || document.querySelector('#vjs-container, #viewJobSSRRoot, .fastviewjob, .jobsearch-ViewJobContainer');"
+            "return p ? (p.innerText || '').slice(0, 20000) : '';"
+        )
+        return text or ""
 
     def _is_external_apply(self):
         """
