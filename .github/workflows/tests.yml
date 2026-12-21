@@ -9,6 +9,10 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # Imagen oficial de Python en vez de actions/setup-python: los runners
+    # nuevos (Ubuntu 26.04) ya no traen Python 3.9, que sigue siendo el
+    # mínimo soportado (requires-python >= 3.9).
+    container: python:${{ matrix.python-version }}-slim
     strategy:
       fail-fast: false
       matrix:
@@ -17,12 +21,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version }}
-          cache: "pip"
-
       - name: Instalar dependencias
         run: |
           python -m pip install --upgrade pip
@@ -30,7 +28,7 @@ jobs:
           pip install pyflakes
 
       - name: Lint (pyflakes)
-        run: pyflakes $(git ls-files '*.py')
+        run: pyflakes chambaflow tests main.py
 
       - name: Tests (pytest)
         run: python -m pytest tests/ -v
