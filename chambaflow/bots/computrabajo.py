@@ -1,5 +1,5 @@
-from chambaflow.driver import get_random_delay, take_screenshot, log_postulacion
-from chambaflow.bots.base import BotBase, WizardApplyMixin
+from chambaflow.driver import get_random_delay, log_postulacion
+from chambaflow.bots.base import BotBase, PagedSearchMixin, WizardApplyMixin
 from typing import Optional
 import re
 from selenium.webdriver.common.by import By
@@ -61,7 +61,7 @@ DETAIL_SEL   = "[data-offers-grid-detail-container]"
 APPLY_BTN_SEL = "[data-apply-link][data-href-offer-apply]"
 
 
-class BotComputrabajo(BotBase, WizardApplyMixin):
+class BotComputrabajo(PagedSearchMixin, BotBase, WizardApplyMixin):
     sitio = "Computrabajo"
 
     LOGIN_CHECK_URL = "https://mx.computrabajo.com/"
@@ -110,131 +110,21 @@ class BotComputrabajo(BotBase, WizardApplyMixin):
         )
 
     # ─────────────────────────────────────────────
-    # ENTRY POINT
+    # BÚSQUEDA (hooks de PagedSearchMixin)
     # ─────────────────────────────────────────────
 
-    def search_and_apply(self, keyword, cv_path, max_apps):
-        """
-        Punto de entrada principal. Recorre páginas de resultados,
-        filtra vacantes relevantes y aplica a cada una.
-        """
-        apps_done = 0
-        keyword_low = (keyword or "").lower()
+    # Hooks de PagedSearchMixin (el bucle de búsqueda vive en bots/base.py)
+    ITEM_ID_KEY = "oi"
+    WAIT_CARD_SEL = CARD_SEL
 
-        # Construir URL de búsqueda:
+    def _build_search_url(self, keyword):
         # "desarrollador react" → "desarrollador-react"
         slug = re.sub(r"\s+", "-", keyword.strip().lower())
         slug = re.sub(r"[^a-z0-9\-]", "", slug)
-        self.search_url = f"https://mx.computrabajo.com/trabajo-de-{slug}"
+        return f"https://mx.computrabajo.com/trabajo-de-{slug}"
 
-        try:
-            print(f"[{self.sitio}] Buscando: {keyword}")
-            self.driver.get(self.search_url)
-            get_random_delay(2.5, 4.0)
-
-            if self.dry_run:
-                print(f"[{self.sitio}] [DRY-RUN] Simulando búsqueda...")
-                return min(2, max_apps)
-
-            max_scan = (
-                self.max_scan_per_keyword
-                if self.controlled_mode
-                else max(30, max_apps * 8)
-            )
-            seen_ids: set[str] = set()
-            page_num = 1
-
-            while apps_done < max_apps:
-                if not self._wait_for_cards():
-                    print(f"[{self.sitio}] No se cargaron cards en pág {page_num}.")
-                    break
-
-                job_items = self._collect_job_items(limit=max_scan)
-                new_items = [j for j in job_items if j["oi"] not in seen_ids]
-                print(
-                    f"[{self.sitio}] Pág {page_num}: "
-                    f"{len(job_items)} cards ({len(new_items)} nuevas)"
-                )
-
-                if not new_items:
-                    print(f"[{self.sitio}] Sin nuevas vacantes en pág {page_num}.")
-                    break
-
-                for idx, item in enumerate(new_items):
-                    if apps_done >= max_apps:
-                        break
-
-                    oi      = item["oi"]
-                    title   = item.get("title") or "Sin título"
-                    company = item.get("company") or ""
-                    seen_ids.add(oi)
-
-                    if not self._is_relevant(title, keyword_low):
-                        print(f"[{self.sitio}] Saltada (no relevante): {title}")
-                        continue
-
-                    if self._skip_if_duplicate(title, company):
-                        continue
-
-                    print(
-                        f"[{self.sitio}] [{idx+1}/{len(new_items)}] "
-                        f"{title} — {company}"
-                    )
-
-                    if not self._click_card(oi, title):
-                        print(f"[{self.sitio}] No se pudo abrir card: {title}")
-                        continue
-
-                    if not self._review_job(title, company, keyword, item.get("location") or ""):
-                        continue
-
-                    if self.apply_to_job(cv_path, oi=oi, title=title, company=company, keyword=keyword):
-                        apps_done += 1
-
-                if apps_done >= max_apps:
-                    break
-
-                # Ir a la siguiente página
-                next_url = self._get_next_page_url()
-                if not next_url:
-                    print(f"[{self.sitio}] Sin página siguiente, fin.")
-                    break
-
-                page_num += 1
-                self.driver.get(next_url)
-                get_random_delay(2.0, 3.5)
-
-        except Exception as e:
-            take_screenshot(self.driver, "computrabajo_main_error")
-            print(f"[{self.sitio}] Error principal: {e}")
-
-        print(f"[{self.sitio}] Postulaciones '{keyword}': {apps_done}")
-        return apps_done
-
-    # ─────────────────────────────────────────────
-    # ESPERA Y CONTEO DE CARDS
-    # ─────────────────────────────────────────────
-
-    def _wait_for_cards(self, timeout=15):
-        try:
-            WebDriverWait(self.driver, timeout).until(
-                EC.presence_of_element_located((By.CSS_SELECTOR, CARD_SEL))
-            )
-            get_random_delay(0.8, 1.5)
-            return True
-        except TimeoutException:
-            src = (self.driver.page_source or "").lower()
-            if "captcha" in src or "robot" in src:
-                print(f"[{self.sitio}] ⚠️  CAPTCHA detectado. Esperando 30s...")
-                get_random_delay(28, 35)
-                return self._count_cards() > 0
-            return False
-
-    def _count_cards(self):
-        try:
-            return len(self.driver.find_elements(By.CSS_SELECTOR, CARD_SEL))
-        except Exception:
-            return 0
+    def _apply_item(self, cv_path, item_id, title, company, keyword):
+        return self.apply_to_job(cv_path, oi=item_id, title=title, company=company, keyword=keyword)
 
     # ─────────────────────────────────────────────
     # PAGINACIÓN

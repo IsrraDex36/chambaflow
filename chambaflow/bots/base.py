@@ -3,6 +3,8 @@ Piezas compartidas entre bots de sitios de empleo.
 
 - BotBase: atributos de __init__ y filtro de relevancia comunes a los tres
   bots (OCC, Computrabajo, Indeed).
+- PagedSearchMixin: bucle de búsqueda paginada + espera de cards, común a
+  Computrabajo e Indeed (los hooks cubren lo que difiere por sitio).
 - WizardApplyMixin: helpers del flujo de postulación multi-paso ("wizard")
   que Computrabajo e Indeed comparten casi línea por línea (formulario
   in-page tras "Postularme" / "Apply"). OCC no lo usa: su flujo es un modal
@@ -16,7 +18,10 @@ import unicodedata
 from datetime import datetime
 from typing import Any, Optional
 
+from selenium.common.exceptions import TimeoutException
 from selenium.webdriver.common.by import By
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import WebDriverWait
 
 from chambaflow.driver import get_random_delay, take_screenshot
 from chambaflow.analyzer import JobAnalyzer, log_analysis
@@ -183,6 +188,175 @@ class BotBase:
         if has_out and not has_in:
             return False
         return None
+
+
+class PagedSearchMixin:
+    """
+    Bucle de búsqueda paginada que Computrabajo e Indeed compartían copiado
+    casi línea por línea: abre la búsqueda, recorre cards nuevas por página,
+    filtra (relevancia, dedupe, review de descripción) y postula.
+
+    Lo que difiere por sitio entra por hooks; el orden de los pasos es el
+    mismo que tenían ambos bots antes de unificar:
+      _skip_before_click -> relevancia -> dedupe -> _click_card
+      -> _skip_after_click -> _review_job -> _apply_item
+
+    Requiere en la subclase: ITEM_ID_KEY, WAIT_CARD_SEL, _build_search_url,
+    _collect_job_items, _click_card, _get_next_page_url, _apply_item.
+    """
+
+    ITEM_ID_KEY: str = ""     # clave del id de vacante en cada item ("oi", "jk")
+    WAIT_CARD_SEL: str = ""   # selector cuya presencia indica que cargó el listado
+
+    # ── hooks (defaults = sin efecto) ──
+
+    def _build_search_url(self, keyword: str) -> str:
+        raise NotImplementedError
+
+    def _on_page_loaded(self):
+        """Tras cargar una página de resultados (Indeed guarda la ventana principal)."""
+
+    def _page_summary_extra(self, new_items) -> str:
+        """Texto extra para la línea 'Pág N: X cards (Y nuevas...)'."""
+        return ""
+
+    def _skip_before_click(self, item, title) -> bool:
+        """True si la card se descarta sin abrirla (ej. Indeed sin IndeedApply)."""
+        return False
+
+    def _skip_after_click(self, title) -> bool:
+        """True si, ya abierto el panel, la vacante se descarta (ej. apply externo)."""
+        return False
+
+    def _apply_item(self, cv_path, item_id, title, company, keyword) -> bool:
+        raise NotImplementedError
+
+    # ── espera de cards ──
+
+    def _count_cards(self):
+        try:
+            return len(self.driver.find_elements(By.CSS_SELECTOR, self.WAIT_CARD_SEL))
+        except Exception:
+            return 0
+
+    def _wait_for_cards(self, timeout=15):
+        try:
+            WebDriverWait(self.driver, timeout).until(
+                EC.presence_of_element_located((By.CSS_SELECTOR, self.WAIT_CARD_SEL))
+            )
+            get_random_delay(0.8, 1.5)
+            return True
+        except TimeoutException:
+            src = (self.driver.page_source or "").lower()
+            if "captcha" in src or "robot" in src:
+                print(f"[{self.sitio}] ⚠️  CAPTCHA detectado. Esperando 30s...")
+                get_random_delay(28, 35)
+                return self._count_cards() > 0
+            return False
+
+    # ── entry point ──
+
+    def search_and_apply(self, keyword, cv_path, max_apps):
+        """
+        Punto de entrada principal. Recorre páginas de resultados,
+        filtra vacantes relevantes y aplica a cada una.
+        """
+        apps_done = 0
+        keyword_low = (keyword or "").lower()
+        self.search_url = self._build_search_url(keyword)
+
+        try:
+            print(f"[{self.sitio}] Buscando: {keyword}")
+            self.driver.get(self.search_url)
+            get_random_delay(2.5, 4.0)
+            self._on_page_loaded()
+
+            if self.dry_run:
+                print(f"[{self.sitio}] [DRY-RUN] Simulando búsqueda...")
+                return min(2, max_apps)
+
+            max_scan = (
+                self.max_scan_per_keyword
+                if self.controlled_mode
+                else max(30, max_apps * 8)
+            )
+            seen_ids: set[str] = set()
+            page_num = 1
+
+            while apps_done < max_apps:
+                if not self._wait_for_cards():
+                    print(f"[{self.sitio}] No se cargaron cards en pág {page_num}.")
+                    break
+
+                job_items = self._collect_job_items(limit=max_scan)
+                new_items = [j for j in job_items if j[self.ITEM_ID_KEY] not in seen_ids]
+                print(
+                    f"[{self.sitio}] Pág {page_num}: "
+                    f"{len(job_items)} cards ({len(new_items)} nuevas"
+                    f"{self._page_summary_extra(new_items)})"
+                )
+
+                if not new_items:
+                    print(f"[{self.sitio}] Sin nuevas vacantes en pág {page_num}.")
+                    break
+
+                for idx, item in enumerate(new_items):
+                    if apps_done >= max_apps:
+                        break
+
+                    item_id = item[self.ITEM_ID_KEY]
+                    title   = item.get("title") or "Sin título"
+                    company = item.get("company") or ""
+                    seen_ids.add(item_id)
+
+                    if self._skip_before_click(item, title):
+                        continue
+
+                    if not self._is_relevant(title, keyword_low):
+                        print(f"[{self.sitio}] Saltada (no relevante): {title}")
+                        continue
+
+                    if self._skip_if_duplicate(title, company):
+                        continue
+
+                    print(
+                        f"[{self.sitio}] [{idx+1}/{len(new_items)}] "
+                        f"{title} — {company}"
+                    )
+
+                    if not self._click_card(item_id, title):
+                        print(f"[{self.sitio}] No se pudo abrir card: {title}")
+                        continue
+
+                    if self._skip_after_click(title):
+                        continue
+
+                    if not self._review_job(title, company, keyword, item.get("location") or ""):
+                        continue
+
+                    if self._apply_item(cv_path, item_id, title, company, keyword):
+                        apps_done += 1
+
+                if apps_done >= max_apps:
+                    break
+
+                # Ir a la siguiente página
+                next_url = self._get_next_page_url()
+                if not next_url:
+                    print(f"[{self.sitio}] Sin página siguiente, fin.")
+                    break
+
+                page_num += 1
+                self.driver.get(next_url)
+                get_random_delay(2.0, 3.5)
+                self._on_page_loaded()
+
+        except Exception as e:
+            take_screenshot(self.driver, f"{self.sitio.lower()}_main_error")
+            print(f"[{self.sitio}] Error principal: {e}")
+
+        print(f"[{self.sitio}] Postulaciones '{keyword}': {apps_done}")
+        return apps_done
 
 
 class WizardApplyMixin:

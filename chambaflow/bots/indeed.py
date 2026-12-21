@@ -1,5 +1,5 @@
-from chambaflow.driver import get_random_delay, take_screenshot, log_postulacion
-from chambaflow.bots.base import BotBase, WizardApplyMixin
+from chambaflow.driver import get_random_delay, log_postulacion
+from chambaflow.bots.base import BotBase, PagedSearchMixin, WizardApplyMixin
 from typing import Optional
 import re
 from selenium.webdriver.common.by import By
@@ -65,7 +65,7 @@ APPLY_NOW_BTN = "button[data-testid='indeedApply'], .ia-IndeedApplyButton, butto
 MODAL_SEL     = "div[id*='indeedapply'], iframe[id*='ia-'], div.ia-BasePage, div[class*='ia-']"
 
 
-class BotIndeed(BotBase, WizardApplyMixin):
+class BotIndeed(PagedSearchMixin, BotBase, WizardApplyMixin):
     sitio = "Indeed"
 
     LOGIN_CHECK_URL = "https://mx.indeed.com/"
@@ -112,134 +112,42 @@ class BotIndeed(BotBase, WizardApplyMixin):
         self.contact = (filter_config or {}).get("contact", {})
 
     # ─────────────────────────────────────────────
-    # ENTRY POINT
+    # BÚSQUEDA (hooks de PagedSearchMixin)
     # ─────────────────────────────────────────────
 
-    def search_and_apply(self, keyword, cv_path, max_apps):
-        apps_done = 0
-        keyword_low = (keyword or "").lower()
+    # Hooks de PagedSearchMixin (el bucle de búsqueda vive en bots/base.py)
+    ITEM_ID_KEY = "jk"
+    # Ojo: más laxo que CARD_SEL a propósito (así estaba antes de unificar):
+    # basta con que aparezca cualquier cardOutline para dar el listado por cargado.
+    WAIT_CARD_SEL = "div.cardOutline"
 
-        q = re.sub(r"\s+", "+", keyword.strip())
-        self.search_url = f"https://mx.indeed.com/jobs?q={q}&l="
+    def _build_search_url(self, keyword):
         self.main_window = None
+        q = re.sub(r"\s+", "+", keyword.strip())
+        return f"https://mx.indeed.com/jobs?q={q}&l="
 
-        try:
-            print(f"[{self.sitio}] Buscando: {keyword}")
-            self.driver.get(self.search_url)
-            get_random_delay(2.5, 4.0)
-            self.main_window = self.driver.current_window_handle
+    def _on_page_loaded(self):
+        self.main_window = self.driver.current_window_handle
 
-            if self.dry_run:
-                print(f"[{self.sitio}] [DRY-RUN] Simulando búsqueda...")
-                return min(2, max_apps)
+    def _page_summary_extra(self, new_items):
+        return f", {sum(1 for j in new_items if j.get('quick_apply'))} con IndeedApply"
 
-            max_scan = (
-                self.max_scan_per_keyword
-                if self.controlled_mode
-                else max(30, max_apps * 8)
-            )
-            seen_jks: set[str] = set()
-            page_num = 1
-
-            while apps_done < max_apps:
-                if not self._wait_for_cards():
-                    print(f"[{self.sitio}] No se cargaron cards en pág {page_num}.")
-                    break
-
-                job_items = self._collect_job_items(limit=max_scan)
-                new_items = [j for j in job_items if j["jk"] not in seen_jks]
-                print(
-                    f"[{self.sitio}] Pág {page_num}: "
-                    f"{len(job_items)} cards ({len(new_items)} nuevas, "
-                    f"{sum(1 for j in new_items if j.get('quick_apply'))} con IndeedApply)"
-                )
-
-                if not new_items:
-                    print(f"[{self.sitio}] Sin nuevas vacantes en pág {page_num}.")
-                    break
-
-                for idx, item in enumerate(new_items):
-                    if apps_done >= max_apps:
-                        break
-
-                    jk      = item["jk"]
-                    title   = item.get("title") or "Sin título"
-                    company = item.get("company") or ""
-                    seen_jks.add(jk)
-
-                    # Solo IndeedApply (tiene badge "Postúlate rápidamente")
-                    if not item.get("quick_apply"):
-                        print(f"[{self.sitio}] Saltada (no es IndeedApply): {title}")
-                        continue
-
-                    if not self._is_relevant(title, keyword_low):
-                        print(f"[{self.sitio}] Saltada (no relevante): {title}")
-                        continue
-
-                    if self._skip_if_duplicate(title, company):
-                        continue
-
-                    print(
-                        f"[{self.sitio}] [{idx+1}/{len(new_items)}] "
-                        f"{title} — {company}"
-                    )
-
-                    # Hacer click en la card para cargar el panel
-                    if not self._click_card(jk, title):
-                        print(f"[{self.sitio}] No se pudo abrir card: {title}")
-                        continue
-
-                    # Verificar en el panel si es IndeedApply (no externa)
-                    if self._is_external_apply():
-                        print(f"[{self.sitio}] Saltada (apply externo en panel): {title}")
-                        continue
-
-                    if not self._review_job(title, company, keyword, item.get("location") or ""):
-                        continue
-
-                    if self.apply_to_job(cv_path, jk=jk, title=title, company=company, keyword=keyword):
-                        apps_done += 1
-
-                if apps_done >= max_apps:
-                    break
-
-                next_url = self._get_next_page_url()
-                if not next_url:
-                    print(f"[{self.sitio}] Sin página siguiente, fin.")
-                    break
-
-                page_num += 1
-                self.driver.get(next_url)
-                get_random_delay(2.0, 3.5)
-                self.main_window = self.driver.current_window_handle
-
-        except Exception as e:
-            take_screenshot(self.driver, "indeed_main_error")
-            print(f"[{self.sitio}] Error principal: {e}")
-
-        print(f"[{self.sitio}] Postulaciones '{keyword}': {apps_done}")
-        return apps_done
-
-    # ─────────────────────────────────────────────
-    # ESPERA Y CONTEO DE CARDS
-    # ─────────────────────────────────────────────
-
-    def _wait_for_cards(self, timeout=15):
-        try:
-            WebDriverWait(self.driver, timeout).until(
-                EC.presence_of_element_located(
-                    (By.CSS_SELECTOR, "div.cardOutline")
-                )
-            )
-            get_random_delay(0.8, 1.5)
+    def _skip_before_click(self, item, title):
+        # Solo IndeedApply (tiene badge "Postúlate rápidamente")
+        if not item.get("quick_apply"):
+            print(f"[{self.sitio}] Saltada (no es IndeedApply): {title}")
             return True
-        except TimeoutException:
-            src = (self.driver.page_source or "").lower()
-            if "captcha" in src or "robot" in src:
-                print(f"[{self.sitio}] ⚠️  CAPTCHA detectado. Esperando 30s...")
-                get_random_delay(28, 35)
-                return len(self.driver.find_elements(By.CSS_SELECTOR, "div.cardOutline")) > 0
-            return False
+        return False
+
+    def _skip_after_click(self, title):
+        # Verificar en el panel si es IndeedApply (no externa)
+        if self._is_external_apply():
+            print(f"[{self.sitio}] Saltada (apply externo en panel): {title}")
+            return True
+        return False
+
+    def _apply_item(self, cv_path, item_id, title, company, keyword):
+        return self.apply_to_job(cv_path, jk=item_id, title=title, company=company, keyword=keyword)
 
     # ─────────────────────────────────────────────
     # PAGINACIÓN
