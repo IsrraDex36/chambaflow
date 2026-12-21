@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import re
+import unicodedata
 from datetime import datetime
 from typing import Any, Optional
 
@@ -20,6 +21,20 @@ from selenium.webdriver.common.by import By
 from chambaflow.driver import get_random_delay, take_screenshot
 from chambaflow.analyzer import JobAnalyzer, log_analysis
 from chambaflow.filters import RelevanceFilter
+
+
+def _strip_accents(s: str) -> str:
+    return "".join(
+        c for c in unicodedata.normalize("NFD", s) if unicodedata.category(c) != "Mn"
+    )
+
+
+def normalize_signature(title: str, company: str) -> str:
+    """Firma título+empresa sin acentos/mayúsculas/espacios dobles, igual en los tres sitios."""
+    def norm(s):
+        s = _strip_accents((s or "").lower().strip())
+        return re.sub(r"\s+", " ", s)
+    return f"{norm(title)}|{norm(company)}"
 
 
 class BotBase:
@@ -42,6 +57,7 @@ class BotBase:
         filter_config: Optional[dict[str, Any]] = None,
         postulaciones_csv: Optional[str] = None,
         profile: Optional[dict[str, Any]] = None,
+        state: Optional[dict] = None,
     ):
         self.driver = driver
         self.dry_run = dry_run
@@ -53,8 +69,50 @@ class BotBase:
         # Análisis de la descripción completa contra el perfil (chambaflow/analyzer.py).
         self.analyzer = JobAnalyzer(profile)
 
+        # Estado persistente entre ejecuciones (chambaflow_state.yaml). El
+        # mismo dict lo comparten los tres bots de una corrida, así que
+        # `seen_applications` deduplica también ENTRE sitios: si ya se
+        # postuló a "Dev React — Acme" en OCC, se salta en Indeed.
+        self.state = state if state is not None else {}
+        self.seen_applications = self.state.setdefault("seen_applications", {})
+        # No volver a postular a la misma vacante (título+empresa) si ya se hizo
+        # dentro de esta ventana de días, aunque el sitio la liste con un id
+        # nuevo (las agencias re-publican el mismo puesto cada pocos días).
+        fc = filter_config or {}
+        self.dedupe_days = max(0, int(fc.get("dedupe_days", 30)))
+
     def _is_relevant(self, title, keyword_low):
         return self.relevance.is_relevant(title, keyword_low)
+
+    # ─────────────────────────────────────────────
+    # DEDUPE (persistido entre ejecuciones y compartido entre sitios)
+    # ─────────────────────────────────────────────
+
+    def _is_duplicate_recent(self, title, company) -> bool:
+        if self.dedupe_days <= 0:
+            return False
+        last = self.seen_applications.get(normalize_signature(title, company))
+        if not last:
+            return False
+        try:
+            last_date = datetime.strptime(str(last), "%Y-%m-%d")
+        except ValueError:
+            return False
+        return (datetime.now() - last_date).days < self.dedupe_days
+
+    def _mark_applied_signature(self, title, company):
+        sig = normalize_signature(title, company)
+        self.seen_applications[sig] = datetime.now().strftime("%Y-%m-%d")
+
+    def _skip_if_duplicate(self, title, company) -> bool:
+        """Imprime el motivo y devuelve True si la vacante debe saltarse por dedupe."""
+        if not self._is_duplicate_recent(title, company):
+            return False
+        print(
+            f"[{self.sitio}] Saltada (ya se postuló a vacante igual en algún sitio "
+            f"hace <{self.dedupe_days}d): {title} — {company}"
+        )
+        return True
 
     def _get_detail_text(self) -> str:
         """Texto del panel de detalle de la vacante abierta. Cada bot lo sobreescribe."""

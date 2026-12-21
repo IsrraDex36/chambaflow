@@ -21,6 +21,7 @@ from chambaflow.state import (
     load_run_state,
     save_run_state,
     count_postulaciones_hoy,
+    prune_seen_applications,
 )
 from chambaflow.bots.occ import BotOCC
 from chambaflow.bots.computrabajo import BotComputrabajo
@@ -218,6 +219,17 @@ def run_once(config_path, sitios_override=None, dry_run=False, keyword_override=
     today_str = datetime.now().strftime('%Y-%m-%d')
     if state_file:
         run_state = load_run_state(state_file)
+        # Firmas de dedupe más viejas que la ventana más grande configurada
+        # (cualquier sitio) ya no sirven: se podan para que el estado no crezca.
+        keep_days = max(
+            [30] + [
+                int((config.get(k) or {}).get('dedupe_days', 30) or 0)
+                for k in ('occ_filter', 'computrabajo_filter', 'indeed_filter')
+            ]
+        )
+        pruned = prune_seen_applications(run_state, keep_days)
+        if pruned:
+            print(f"Estado: {pruned} firma(s) de postulaciones de hace >{keep_days} días descartada(s).")
     if rotate_keywords and state_file and keywords:
         keyword_offset = int(run_state.get('keyword_offset', 0))
         if reset_rotation_daily and run_state.get('rotation_date') != today_str:
@@ -320,6 +332,7 @@ def run_once(config_path, sitios_override=None, dry_run=False, keyword_override=
                     filter_config=ct_filter,
                     postulaciones_csv=csv_log,
                     profile=profile_cfg,
+                    state=run_state,
                 )
             )
         if 'indeed' in sitios:
@@ -333,6 +346,7 @@ def run_once(config_path, sitios_override=None, dry_run=False, keyword_override=
                     filter_config=indeed_filter,
                     postulaciones_csv=csv_log,
                     profile=profile_cfg,
+                    state=run_state,
                 )
             )
 

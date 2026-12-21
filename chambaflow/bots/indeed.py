@@ -96,6 +96,7 @@ class BotIndeed(BotBase, WizardApplyMixin):
         filter_config: Optional[dict] = None,
         postulaciones_csv: Optional[str] = None,
         profile: Optional[dict] = None,
+        state: Optional[dict] = None,
     ):
         super().__init__(
             driver,
@@ -105,6 +106,7 @@ class BotIndeed(BotBase, WizardApplyMixin):
             filter_config=filter_config,
             postulaciones_csv=postulaciones_csv,
             profile=profile,
+            state=state,
         )
         self.main_window = None
         self.contact = (filter_config or {}).get("contact", {})
@@ -172,6 +174,9 @@ class BotIndeed(BotBase, WizardApplyMixin):
 
                     if not self._is_relevant(title, keyword_low):
                         print(f"[{self.sitio}] Saltada (no relevante): {title}")
+                        continue
+
+                    if self._skip_if_duplicate(title, company):
                         continue
 
                     print(
@@ -479,6 +484,8 @@ class BotIndeed(BotBase, WizardApplyMixin):
                 "Postulado",
                 keyword=keyword,
             )
+        if success and not self.dry_run:
+            self._mark_applied_signature(title, company)
         return success
 
     def _try_click_apply_button(self, btn):

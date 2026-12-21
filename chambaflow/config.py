@@ -80,13 +80,14 @@ _FILTER_KEYS = {
     "include_tech_terms": list,
     "keyword_ignore_tokens": list,
     "include_title_must_contain_any": list,
-    # Solo OCC (antigüedad / dedupe):
+    # Ventana de dedupe por título+empresa (los tres sitios, compartida):
+    "dedupe_days": _NUM,
+    # Solo OCC (antigüedad de la publicación):
     "min_days_old": _NUM,
     "max_days_old": _NUM,
     "sort_by_date": bool,
     "reject_unknown_posting_age": bool,
     "max_pages_when_sorted_by_date": int,
-    "dedupe_days": _NUM,
 }
 
 _SCHEMA = {

@@ -1,11 +1,10 @@
 from chambaflow.driver import get_random_delay, take_screenshot, log_postulacion
-from chambaflow.bots.base import BotBase
+from chambaflow.bots.base import BotBase, _strip_accents
 from chambaflow.answers import QuestionAnswerer, log_answer
 from typing import Optional
 import re
 import time
 import os
-import unicodedata
 from datetime import datetime
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.action_chains import ActionChains
@@ -42,19 +41,6 @@ from selenium.common.exceptions import (
 # ─────────────────────────────────────────────────────────────
 
 CARD_SEL = "[data-offers-grid-offer-item-container]"
-
-
-def _strip_accents(s: str) -> str:
-    return "".join(
-        c for c in unicodedata.normalize("NFD", s) if unicodedata.category(c) != "Mn"
-    )
-
-
-def _normalize_signature(title: str, company: str) -> str:
-    def norm(s):
-        s = _strip_accents((s or "").lower().strip())
-        return re.sub(r"\s+", " ", s)
-    return f"{norm(title)}|{norm(company)}"
 
 
 def spanish_relative_days_ago(text: str) -> Optional[int]:
@@ -125,13 +111,12 @@ class BotOCC(BotBase):
             filter_config=filter_config,
             postulaciones_csv=postulaciones_csv,
             profile=profile,
+            state=state,
         )
 
-        # Estado persistente entre ejecuciones (chambaflow_state.yaml):
-        # dedupe de postulaciones por título+empresa y bloqueo de vacantes
-        # cuyo modal de conocimientos ya falló demasiadas veces.
-        self.state = state if state is not None else {}
-        self.seen_applications = self.state.setdefault("seen_applications", {})
+        # Estado persistente entre ejecuciones (chambaflow_state.yaml): el
+        # dedupe por título+empresa vive en BotBase; aquí solo el bloqueo de
+        # vacantes cuyo modal de conocimientos ya falló demasiadas veces.
         self.failed_jobs = self.state.setdefault("failed_jobs", {})
 
         # Filtros propios de OCC (antigüedad de la publicación, dedupe), no
@@ -147,10 +132,6 @@ class BotOCC(BotBase):
         self.reject_unknown_posting_age = bool(fc.get("reject_unknown_posting_age", False))
         # Cuando ordenamos por fecha: solo procesar esta cantidad de páginas (1 = solo primera, ofertas más recientes)
         self.max_pages_when_sorted_by_date = max(1, int(fc.get("max_pages_when_sorted_by_date", 1)))
-        # No volver a postular a la misma vacante (título+empresa) si ya se hizo
-        # dentro de esta ventana de días, aunque OCC la liste con un job_id nuevo
-        # (las agencias re-publican el mismo puesto cada pocos días).
-        self.dedupe_days = max(0, int(fc.get("dedupe_days", 30)))
 
         # Respuestas a preguntas filtro (modal conversacional). Ver chambaflow/answers.py.
         self.answerer = QuestionAnswerer(answers_config)
@@ -717,25 +698,10 @@ class BotOCC(BotBase):
             self._scroll_to_load(target=10)
 
     # ─────────────────────────────────────────────
-    # DEDUPE Y BLOQUEO DE VACANTES PROBLEMÁTICAS
-    # (persistido entre ejecuciones via chambaflow_state.yaml)
+    # BLOQUEO DE VACANTES PROBLEMÁTICAS
+    # (persistido entre ejecuciones via chambaflow_state.yaml; el dedupe
+    # por título+empresa está en BotBase)
     # ─────────────────────────────────────────────
-
-    def _is_duplicate_recent(self, title, company) -> bool:
-        if self.dedupe_days <= 0:
-            return False
-        last = self.seen_applications.get(_normalize_signature(title, company))
-        if not last:
-            return False
-        try:
-            last_date = datetime.strptime(last, "%Y-%m-%d")
-        except ValueError:
-            return False
-        return (datetime.now() - last_date).days < self.dedupe_days
-
-    def _mark_applied_signature(self, title, company):
-        sig = _normalize_signature(title, company)
-        self.seen_applications[sig] = datetime.now().strftime("%Y-%m-%d")
 
     def _job_blocked_by_past_failures(self, job_id) -> bool:
         if not job_id:
