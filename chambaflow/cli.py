@@ -12,7 +12,7 @@ from typing import List, Optional
 import typer
 
 from chambaflow.driver import setup_driver, log_postulacion, cleanup_old_screenshots, release_driver
-from chambaflow.config import load_config, ensure_config_exists
+from chambaflow.config import load_config, ensure_config_exists, validate_config, ConfigError
 from chambaflow.browser_detect import detect_os, detect_available_browsers
 from chambaflow.state import (
     normalize_keywords,
@@ -133,11 +133,47 @@ def debugger_is_available(debugger_address):
     except (urllib.error.URLError, TimeoutError, ValueError):
         return False
 
+def load_checked_config(config_path, show_warnings=True):
+    """
+    Carga config.yaml y lo valida. Errores -> imprime y lanza ConfigError
+    (el bot no debe arrancar con esa config). Avisos -> imprime y sigue.
+    """
+    cfg = load_config(config_path)
+    errors, warnings = validate_config(cfg)
+    if show_warnings:
+        for w in warnings:
+            print(f"⚠ config: {w}")
+    if errors:
+        for e in errors:
+            print(f"✗ config: {e}")
+        raise ConfigError(f"{len(errors)} error(es) en '{config_path}'.")
+    return cfg
+
+
+def enter_project_dir(config_path):
+    """
+    Cambia el cwd a la carpeta de config.yaml. Todas las rutas relativas
+    (postulaciones.csv, chambaflow_state.yaml, tu_cv.pdf, screenshots/,
+    analisis.csv, respuestas_kq.csv...) quedan junto al config, sin importar
+    desde dónde se lance el comando. Antes dependían del cwd: correr desde
+    otra carpeta dispersaba los datos y reiniciaba la cuota diaria.
+    """
+    project_dir = os.path.dirname(os.path.abspath(config_path))
+    if project_dir and os.path.isdir(project_dir) and os.getcwd() != project_dir:
+        os.chdir(project_dir)
+
+
 DRY_RUN_CSV = "postulaciones_dryrun.csv"
 
 
 def run_once(config_path, sitios_override=None, dry_run=False, keyword_override=None, isolate_dry_run_csv=False):
-    config = load_config(config_path)
+    # Se revalida en cada corrida: con scheduler, config.yaml puede editarse
+    # entre ejecuciones. Los avisos ya se mostraron al arrancar `run`.
+    try:
+        config = load_checked_config(config_path, show_warnings=False)
+    except ConfigError as e:
+        print(f"No se ejecuta: {e}")
+        return
     keywords = normalize_keywords(config.get('keywords', []))
     sitios = sitios_override if sitios_override is not None else config.get('sitios', [])
 
@@ -460,7 +496,12 @@ def run(
     """Ejecuta el bot: busca y postula en los sitios configurados."""
     config_path = os.path.abspath(config)
     ensure_config_exists(config_path)
-    cfg = load_config(config_path)
+    enter_project_dir(config_path)
+    try:
+        cfg = load_checked_config(config_path)
+    except ConfigError as e:
+        print(f"Corrige config.yaml y vuelve a intentar. {e}")
+        raise typer.Exit(code=1)
 
     # dry-run aísla postulaciones.csv a un archivo aparte solo cuando se usa el
     # --config por default: si el usuario ya apuntó a otro config explícito,
@@ -538,7 +579,12 @@ def status(
     """Muestra la cuota de postulaciones de hoy y la última registrada en el CSV."""
     config_path = os.path.abspath(config)
     ensure_config_exists(config_path)
-    cfg = load_config(config_path)
+    enter_project_dir(config_path)
+    try:
+        cfg = load_checked_config(config_path)
+    except ConfigError as e:
+        print(f"Corrige config.yaml y vuelve a intentar. {e}")
+        raise typer.Exit(code=1)
 
     daily_cfg = cfg.get('daily_quota') or {}
     csv_log = cfg.get('postulaciones_csv') or daily_cfg.get('csv_path', 'postulaciones.csv')
@@ -580,6 +626,21 @@ def config_show(
         Console().print(Syntax(content, "yaml", theme="ansi_dark", line_numbers=False))
     except ImportError:
         print(content)
+
+
+@config_app.command("check")
+def config_check(
+    config: str = typer.Option("config.yaml", "--config", help="Ruta al archivo de configuración."),
+):
+    """Valida config.yaml sin correr el bot: tipos, claves desconocidas, combinaciones imposibles."""
+    config_path = os.path.abspath(config)
+    ensure_config_exists(config_path)
+    try:
+        load_checked_config(config_path)
+    except ConfigError as e:
+        print(e)
+        raise typer.Exit(code=1)
+    print(f"✓ '{config_path}' sin errores.")
 
 
 @config_app.command("edit")
