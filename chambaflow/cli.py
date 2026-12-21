@@ -637,6 +637,65 @@ def status(
         )
 
 
+@app.command()
+def diagnose(
+    config: str = typer.Option("config.yaml", "--config", help="Ruta al archivo de configuración."),
+    sitio: Optional[List[Sitio]] = typer.Option(
+        None, "--sitio", help="Sitio a revisar (repetible). Si se omite: la lista 'sitios' de config.yaml."
+    ),
+    keyword: Optional[str] = typer.Option(
+        None, "--keyword", help="Búsqueda a usar. Default: la primera keyword de config.yaml."
+    ),
+    guardar_html: bool = typer.Option(
+        False, "--guardar-html", help="Guarda el HTML del listado y del detalle en diagnostico/ (para fixtures)."
+    ),
+):
+    """Verifica los selectores de cada sitio contra tu sesión real, sin postular."""
+    from chambaflow.diagnose import diagnose_bot, print_report
+
+    config_path = os.path.abspath(config)
+    ensure_config_exists(config_path)
+    enter_project_dir(config_path)
+    try:
+        cfg = load_checked_config(config_path)
+    except ConfigError as e:
+        print(f"Corrige config.yaml y vuelve a intentar. {e}")
+        raise typer.Exit(code=1)
+
+    sitios = [s.value for s in sitio] if sitio else list(cfg.get('sitios') or SITIOS_DISPONIBLES)
+    keywords = normalize_keywords(cfg.get('keywords', []))
+    kw = keyword or (keywords[0] if keywords else "desarrollador")
+    debugger_address = cfg.get('debugger_address', '')
+    if debugger_address and not debugger_is_available(debugger_address):
+        print(f"Error: no se detectó navegador en {debugger_address}. Ábrelo en modo depuración primero.")
+        raise typer.Exit(code=1)
+
+    print(f"Diagnóstico de selectores (solo lectura, no postula) · búsqueda: '{kw}'")
+    session_dir = cfg.get('session_dir') or (
+        "session_data_chrome" if str(cfg.get('browser', 'chrome')).lower() == "chrome" else "session_data_brave"
+    )
+    driver = setup_driver(
+        headless=False,
+        session_dir=session_dir,
+        browser=cfg.get('browser', 'chrome'),
+        debugger_address=debugger_address,
+    )
+    classes = {"occ": BotOCC, "computrabajo": BotComputrabajo, "indeed": BotIndeed}
+    all_ok = True
+    try:
+        for name in sitios:
+            bot = classes[name](driver, dry_run=True)
+            report = diagnose_bot(bot, kw, guardar_html=guardar_html)
+            print_report(report)
+            all_ok = all_ok and report.ok
+    finally:
+        release_driver(driver, attached=bool(debugger_address))
+    if guardar_html:
+        print("\nRevisa los HTML guardados antes de subirlos a git: pueden incluir datos de tu cuenta.")
+    if not all_ok:
+        raise typer.Exit(code=1)
+
+
 @config_app.command("show")
 def config_show(
     config: str = typer.Option("config.yaml", "--config", help="Ruta al archivo de configuración."),

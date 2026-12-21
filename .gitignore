@@ -17,6 +17,7 @@ session_data_chrome/
 
 # Datos locales y sensibles
 config.yaml
+config.yaml.bak*
 tu_cv.pdf
 postulaciones.csv
 postulaciones.csv.bak
@@ -26,6 +27,7 @@ chambaflow_state.yaml
 
 # Evidencia temporal
 logs/
+diagnostico/
 screenshots/*
 !screenshots/README.txt
 
