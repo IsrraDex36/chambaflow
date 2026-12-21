@@ -121,6 +121,7 @@ _SCHEMA = {
     "rotate_user_agent": bool,
     "stealth_mode": bool,
     "screenshots_retention_days": int,
+    "log_dir": _STR_OR_NONE,
     "scheduler": {
         "enabled": bool,
         "start_hour": int,

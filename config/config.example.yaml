@@ -12,6 +12,11 @@ controlled_mode: true
 # (no toca los .log de fallos). 0 o negativo desactiva la limpieza.
 screenshots_retention_days: 30
 
+# Copia de todo lo que sale en consola, con fecha/hora, en logs/chambaflow.log
+# (rota a 2 MB, guarda 5 archivos). Incluye tracebacks de errores inesperados.
+# "" desactiva el log a archivo.
+log_dir: logs
+
 # --- Cuota diaria entre ejecuciones ---
 # Si count_from_csv: true, se cuentan las filas de hoy en el CSV (Status sin "Simulado"/"dry")
 # y el bot solo usará el saldo restante hasta max_postulaciones_dia.

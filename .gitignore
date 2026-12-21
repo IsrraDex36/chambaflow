@@ -25,6 +25,7 @@ analisis.csv
 chambaflow_state.yaml
 
 # Evidencia temporal
+logs/
 screenshots/*
 !screenshots/README.txt
 

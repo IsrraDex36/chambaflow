@@ -13,6 +13,7 @@ import typer
 
 from chambaflow.driver import setup_driver, log_postulacion, cleanup_old_screenshots, release_driver
 from chambaflow.config import load_config, ensure_config_exists, validate_config, ConfigError
+from chambaflow.logs import setup_logging, log_exception
 from chambaflow.browser_detect import detect_os, detect_available_browsers
 from chambaflow.state import (
     normalize_keywords,
@@ -521,14 +522,24 @@ def run(
             print(f"  → Ejecutando: {', '.join(sitios_override)}")
         print()
 
+    # Después del menú: questionary dibuja directo en la terminal y no hace
+    # falta guardar esas pantallas en el log.
+    log_path = setup_logging(cfg.get('log_dir', 'logs'))
+    if log_path:
+        print(f"Log de esta corrida: {log_path}")
+
     scheduler_cfg = cfg.get('scheduler') or {}
     scheduler_enabled = bool(scheduler_cfg.get('enabled', False))
 
     if not scheduler_enabled:
-        run_once(
-            config_path, sitios_override, dry_run=dry_run, keyword_override=keyword,
-            isolate_dry_run_csv=isolate_dry_run_csv,
-        )
+        try:
+            run_once(
+                config_path, sitios_override, dry_run=dry_run, keyword_override=keyword,
+                isolate_dry_run_csv=isolate_dry_run_csv,
+            )
+        except Exception:
+            log_exception("Corrida terminada por error inesperado")
+            raise
         return
 
     start_hour = int(scheduler_cfg.get('start_hour', 7))
@@ -554,6 +565,7 @@ def run(
                     )
                 except Exception as e:
                     print(f"Error en ejecución #{run_number}: {e}")
+                    log_exception(f"Traceback de la ejecución #{run_number}")
 
                 next_run = datetime.now() + timedelta(minutes=pause_min)
                 print(f"\nPausa {pause_min} min. Próxima ejecución: {next_run.strftime('%H:%M:%S')}")
