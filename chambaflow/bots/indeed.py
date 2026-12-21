@@ -1,5 +1,5 @@
 from chambaflow.driver import get_random_delay, log_postulacion
-from chambaflow.bots.base import BotBase, PagedSearchMixin, WizardApplyMixin
+from chambaflow.bots.base import BotBase, ChallengeBlocked, PagedSearchMixin, WizardApplyMixin
 from typing import Optional
 import re
 from selenium.webdriver.common.by import By
@@ -120,6 +120,9 @@ class BotIndeed(PagedSearchMixin, BotBase, WizardApplyMixin):
     # Ojo: más laxo que CARD_SEL a propósito (así estaba antes de unificar):
     # basta con que aparezca cualquier cardOutline para dar el listado por cargado.
     WAIT_CARD_SEL = "div.cardOutline"
+    # Indeed es el sitio que más pide "no soy un robot": ritmo más pausado
+    # entre vacantes para no encadenar peticiones.
+    JOB_DELAY = (4.0, 8.0)
 
     def _build_search_url(self, keyword):
         self.main_window = None
@@ -363,6 +366,19 @@ class BotIndeed(PagedSearchMixin, BotBase, WizardApplyMixin):
             self.driver.switch_to.window(new_win)
             get_random_delay(1.5, 2.5)
             print(f"[{self.sitio}] Nueva ventana abierta: {self.driver.current_url[:60]}")
+
+            # El formulario de IndeedApply (smartapply.indeed.com) también
+            # puede pedir verificación. Si no se resuelve, ChallengeBlocked
+            # sube hasta search_and_apply, que deja de usar Indeed.
+            try:
+                self.wait_if_challenge(f"postular a '{title}'")
+            except ChallengeBlocked:
+                try:
+                    self.driver.close()
+                    self.driver.switch_to.window(self.main_window)
+                except Exception:
+                    pass
+                raise
 
             success = self._handle_indeed_apply_flow(cv_path, jk=jk, title=title)
 

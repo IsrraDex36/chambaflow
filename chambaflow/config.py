@@ -96,6 +96,7 @@ _SCHEMA = {
     "debugger_address": _STR_OR_NONE,
     "auto_launch_browser": bool,
     "login_wait_min": _NUM,
+    "challenge_wait_min": _NUM,
     "session_dir": _STR_OR_NONE,
     "keywords": list,
     "cv_path": str,
@@ -248,9 +249,10 @@ def validate_config(cfg):
     if isinstance(browser, str) and browser.strip().lower() not in BROWSERS_VALIDOS:
         errors.append(f"'browser: {browser}' no es válido. Usa: {', '.join(BROWSERS_VALIDOS)}.")
 
-    wait = cfg.get("login_wait_min")
-    if _type_ok(wait, _NUM) and wait <= 0:
-        errors.append("'login_wait_min' debe ser mayor que 0 (minutos que se espera a que inicies sesión).")
+    for key in ("login_wait_min", "challenge_wait_min"):
+        wait = cfg.get(key)
+        if _type_ok(wait, _NUM) and wait <= 0:
+            errors.append(f"'{key}' debe ser mayor que 0 (minutos de espera).")
 
     for key in ("max_postulaciones_dia", "occ_max_scan_per_keyword", "screenshots_retention_days"):
         v = cfg.get(key)

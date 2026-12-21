@@ -2,6 +2,9 @@
 
 ## Cambios recientes
 
+- **Retos "no soy un robot"** (`BotBase.wait_if_challenge`): detecta Cloudflare/Turnstile, hCaptcha y reCAPTCHA (título "Un momento…", iframes, textos) al buscar, paginar, revisar sesión y abrir IndeedApply. El bot **no** los resuelve ni intenta evitarlos: avisa y espera hasta `challenge_wait_min` (default 5) a que lo resuelvas en el navegador; sin consola o sin resolver, deja ese sitio por la corrida (`bot.blocked`). Antes dormía 30 s y se rendía. Indeed espera 4–8 s entre vacantes (`JOB_DELAY`).
+- **Computrabajo, verificado en vivo**: detecta sesión cerrada por `[data-login-button-desktop]` (el texto "Login" no coincidía y la sesión salía "sin confirmar"); `LOGIN_URL` = `candidato.mx.computrabajo.com/acceso/`; la ubicación ya no toma la calificación de la empresa ("4.0"); las cards marcadas "Postulado" se saltan sin abrirse.
+
 - **Entrada de `chambaflow run` rediseñada** (`chambaflow/ui.py`): menú con los sitios de config ya marcados, panel de resumen (sitios, búsquedas, cuota, modo de análisis, navegador, avisos) con confirmación, pasos numerados (Navegador → Sesiones → Búsqueda) y resumen final por sitio.
 - **Espera de inicio de sesión** (`chambaflow/login.py`): si un sitio no tiene sesión, el bot abre su pantalla de login y espera hasta `login_wait_min` (default 10 min). Lo detecta solo leyendo la página actual sin navegar, para no borrar el formulario, o con Enter. Todas las sesiones se resuelven antes de empezar a postular. Antes saltaba el sitio y había que volver a correr el bot.
 - **Abre el navegador solo** (`chambaflow/launcher.py`): con `debugger_address` local y sin navegador escuchando, lanza Brave/Chrome con `--remote-debugging-port` y el perfil de `session_dir`, igual que `scripts/run_occ.sh`. `auto_launch_browser: false` vuelve al comportamiento anterior (abortar).

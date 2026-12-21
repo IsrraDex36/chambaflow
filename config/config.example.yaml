@@ -9,6 +9,10 @@ auto_launch_browser: true
 # Minutos que el bot espera a que inicies sesión en cada sitio que no la
 # tenga (solo con consola interactiva; en segundo plano el sitio se salta).
 login_wait_min: 10
+# Si un sitio muestra "no soy un robot" (Indeed lo hace seguido, vía
+# Cloudflare), el bot NO lo resuelve: espera estos minutos a que lo resuelvas
+# tú en el navegador y sigue. Sin consola interactiva, deja ese sitio.
+challenge_wait_min: 5
 cv_path: "tu_cv.pdf"
 max_postulaciones_dia: 10
 occ_max_scan_per_keyword: 6

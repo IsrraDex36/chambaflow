@@ -73,6 +73,9 @@ def ensure_logged_in(
         ui = ui_mod
 
     state = bot.is_logged_in()
+    if getattr(bot, "blocked", False):
+        # is_logged_in() se topó con un reto anti-bot y no se resolvió.
+        return False
     if state is True:
         ui.login_ok(bot.sitio)
         return True

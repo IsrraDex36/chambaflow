@@ -1,5 +1,5 @@
 from chambaflow.driver import get_random_delay, take_screenshot, log_postulacion
-from chambaflow.bots.base import BotBase, _strip_accents
+from chambaflow.bots.base import BotBase, ChallengeBlocked, _strip_accents
 from chambaflow.answers import QuestionAnswerer, log_answer
 from typing import Optional
 import re
@@ -153,11 +153,16 @@ class BotOCC(BotBase):
         self.search_url = f"https://www.occ.com.mx/empleos/de-{keyword.replace(' ', '-')}/"
         keyword_low = (keyword or "").lower()
 
+        if self.blocked:
+            print(f"[{self.sitio}] Sitio en pausa por un reto anti-bot sin resolver; se salta '{keyword}'.")
+            return 0
+
         try:
             print(f"[{self.sitio}] Buscando: {keyword}")
             if not self._safe_get(self.search_url):
                 return apps_done
             get_random_delay(2.0, 3.0)
+            self.wait_if_challenge(f"buscar '{keyword}'")
 
             if self.sort_by_date:
                 self._apply_sort_by_date()
@@ -303,8 +308,11 @@ class BotOCC(BotBase):
                 if not self._safe_get(next_url):
                     break
                 get_random_delay(2.0, 3.0)
+                self.wait_if_challenge(f"pasar a la página {page + 1}")
                 page += 1
 
+        except ChallengeBlocked:
+            print(f"[{self.sitio}] Se deja de usar {self.sitio} en esta corrida (reto anti-bot sin resolver).")
         except Exception as e:
             take_screenshot(self.driver, "occ_main_error")
             print(f"[{self.sitio}] Error principal: {e}")

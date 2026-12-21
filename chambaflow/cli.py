@@ -229,6 +229,7 @@ def run_once(
         session_dir = "session_data_chrome" if str(browser).lower() == "chrome" else "session_data_brave"
     auto_launch = bool(config.get('auto_launch_browser', True))
     login_wait_min = float(config.get('login_wait_min', 10))
+    challenge_wait_min = float(config.get('challenge_wait_min', 5))
 
     if keyword_override:
         kw_list = [keyword_override]
@@ -391,6 +392,9 @@ def run_once(
 
         # Todas las sesiones primero: si falta alguna se abre su login y se
         # espera; después el resto de la corrida queda desatendida.
+        for bot in bots:
+            bot.interactive = interactive
+            bot.challenge_wait_min = challenge_wait_min
         if confirm:
             ui.step(2, "Sesiones")
         bots = login_phase(bots, interactive=interactive, timeout_s=login_wait_min * 60)
@@ -407,6 +411,8 @@ def run_once(
 
         for bot in bots:
             for keyword in kw_list:
+                if bot.blocked:
+                    break
                 if remaining_quota <= 0 or total_aplicaciones >= remaining_quota:
                     if remaining_quota <= 0:
                         print("Límite diario alcanzado (cuota restante = 0).")
