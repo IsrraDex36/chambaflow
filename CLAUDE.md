@@ -14,18 +14,20 @@ El código vivía como scripts sueltos en la raíz (`cv_bot_occ.py`, `cv_bot_com
 main.py                  # wrapper delgado: from chambaflow.cli import main
 chambaflow/
   cli.py                 # antes main.py: menú, argparse, run_once(), scheduler
-  config.py              # load_config()
+  config.py              # load_config(), validate_config() (esquema _SCHEMA), ConfigError
   driver.py              # antes utils.py: setup_driver, get_random_delay, log_postulacion, take_screenshot
   state.py               # antes search_session.py: rotación keywords, cuota diaria (sin cambios de lógica)
   filters.py             # RelevanceFilter — filtro de relevancia por título, ÚNICO (antes triplicado)
   answers.py             # QuestionAnswerer — responde preguntas filtro de reclutadores (bloque `answers`)
   analyzer.py            # JobAnalyzer — analiza la DESCRIPCIÓN contra `profile` (skills, años, inglés, modalidad, sueldo)
+  logs.py                # setup_logging(): copia stdout a logs/chambaflow.log (rotativo) + log_exception()
+  diagnose.py            # `chambaflow diagnose`: recorre en solo lectura búsqueda→card→descripción y reporta qué selector falla
   browser_detect.py      # detect_os(), find_browser_path(), detect_available_browsers() (mac/Windows/Linux)
   bots/
-    base.py              # BotBase (init común + self.relevance) y WizardApplyMixin (helpers de formulario)
+    base.py              # BotBase (init común, relevancia, dedupe), PagedSearchMixin (bucle de búsqueda CT/Indeed), WizardApplyMixin (helpers de formulario)
     occ.py               # BotOCC(BotBase)
-    computrabajo.py       # BotComputrabajo(BotBase, WizardApplyMixin)
-    indeed.py            # BotIndeed(BotBase, WizardApplyMixin)
+    computrabajo.py       # BotComputrabajo(PagedSearchMixin, BotBase, WizardApplyMixin)
+    indeed.py            # BotIndeed(PagedSearchMixin, BotBase, WizardApplyMixin)
 config/
   config.example.yaml    # antes "config.example copy.yaml" (nombre roto, corregido)
 scripts/
@@ -34,12 +36,13 @@ docs/
   README_OCC.md / CONTRIBUTING.md / CHANGELOG.md
 ```
 
-`config.yaml`, `postulaciones.csv`, `chambaflow_state.yaml`, `tu_cv.pdf`, `screenshots/` siguen en la raíz (datos runtime del usuario, gitignored, rutas relativas asumidas desde el cwd del proyecto).
+`config.yaml`, `postulaciones.csv`, `chambaflow_state.yaml`, `tu_cv.pdf`, `screenshots/` siguen en la raíz (datos runtime del usuario, gitignored; rutas relativas resueltas desde la carpeta de `config.yaml`, ver Gotchas).
 
-### Por qué `BotBase` / `WizardApplyMixin` y qué NO se unificó
+### Por qué `BotBase` / `PagedSearchMixin` / `WizardApplyMixin` y qué NO se unificó
 
-- `BotBase`: constructor común (`driver`, `dry_run`, `controlled_mode`, `max_scan_per_keyword`, `search_url`, `postulaciones_csv`) + `self.relevance = RelevanceFilter(filter_config)` + `_is_relevant()` delegando ahí. Lo heredan los tres bots.
+- `BotBase`: constructor común (`driver`, `dry_run`, `controlled_mode`, `max_scan_per_keyword`, `search_url`, `postulaciones_csv`, `state`) + `self.relevance = RelevanceFilter(filter_config)` + `_is_relevant()` delegando ahí + dedupe (`_is_duplicate_recent`, `_mark_applied_signature`, `_skip_if_duplicate`). Lo heredan los tres bots.
 - `WizardApplyMixin` (solo `BotComputrabajo`/`BotIndeed`, **no** OCC): helpers del flujo multi-paso tipo wizard — `_get_input_label_or_aria`, `_get_radio_label`, `_has_visible_form_fields`, `_click_continue_button`/`_find_submit_button`/`_click_submit_button` (genéricos, reciben `CONTINUE_XPATHS`/`SUBMIT_XPATHS` como class attrs por subclase), `_capture_apply_failure_debug` (genérico vía `self.sitio.lower()` para nombrar logs/screenshots). OCC no lo usa porque su flujo es un modal de un solo paso con DOM propio (`_handle_knowledge_modal`), no un wizard multi-página.
+- `PagedSearchMixin` (solo `BotComputrabajo`/`BotIndeed`): `search_and_apply`, `_wait_for_cards`, `_count_cards` comunes. Cada sitio aporta hooks: `ITEM_ID_KEY` (`"oi"`/`"jk"`), `WAIT_CARD_SEL` (Indeed usa `"div.cardOutline"`, más laxo que su `CARD_SEL`, a propósito), `_build_search_url`, `_on_page_loaded` (Indeed guarda `main_window`), `_page_summary_extra`, `_skip_before_click` (Indeed sin IndeedApply), `_skip_after_click` (Indeed apply externo), `_apply_item`. Orden fijo: skip_before → relevancia → dedupe → click → skip_after → `_review_job` → apply. La MRO pone `PagedSearchMixin` antes de `BotBase`.
 - **Deliberadamente NO unificado** (queda por bot, con contenido/selectores propios): `_infer_input_value` (textos de respuesta genérica difieren por sitio), `_handle_questions_step` (orden/detalle de manejo de selects/radios difiere sutilmente), `_click_card`/`_panel_has_content`/paginación (selectores CSS específicos de cada sitio), `_detect_apply_page_type` (señales de texto por sitio). Fusionar esto tenía riesgo de alterar comportamiento de un flujo Selenium ya funcional sin forma de probarlo sin sesión real logueada — se dejó fuera a propósito.
 
 ### Efecto colateral relevante del refactor
@@ -114,14 +117,19 @@ Algunas vacantes abren tras "Postularme" un modal conversacional (`#kq-conversat
 
 ## Dedupe / anti-doble-postulación
 
-`BotOCC` normaliza título+empresa (`_normalize_signature`, quita acentos/espacios) y guarda firmas ya aplicadas en `state` (compartido vía `chambaflow_state.yaml`) para no repetir vacantes entre corridas (`_is_duplicate_recent`). Solo OCC lo hace. Computrabajo/Indeed detectan "ya aplicado" leyendo el panel (`_already_applied_panel` / equivalente) en vez de firma persistida.
+`BotBase` normaliza título+empresa (`bots/base.py::normalize_signature`, quita acentos/espacios) y guarda firmas en `state["seen_applications"]` (persistido en `chambaflow_state.yaml`). El mismo dict `run_state` se pasa a los tres bots, así que el dedupe es **entre sitios**: postular en OCC salta la misma vacante en Indeed. Ventana: `dedupe_days` del bloque de filtro de cada sitio (default 30). `run_once()` poda firmas más viejas que el mayor `dedupe_days` configurado (`state.py::prune_seen_applications`). Computrabajo/Indeed además siguen detectando "ya aplicado" leyendo el panel. `failed_jobs` (bloqueo por modal fallido) sigue siendo solo OCC.
+
+El estado se guarda tras cada keyword y en el `finally` de `run_once()`, con escritura atómica (`save_run_state`: temporal + `os.replace`).
 
 ## Gotchas no obvios
 
+- En modo `debugger_address` el bot **no** llama `driver.quit()` (podía cerrar el navegador/pestañas del usuario): `driver.py::release_driver(attached=True)` solo detiene chromedriver.
+- `run`/`status`/`diagnose` hacen `chdir` a la carpeta de `config.yaml` (`cli.py::enter_project_dir`): todas las rutas relativas (CSV, estado, CV, `screenshots/`, `logs/`, `analisis.csv`...) se resuelven desde ahí, no desde el cwd de lanzamiento.
+- `config.py::validate_config()` corre al arrancar y en cada `run_once()` (el scheduler revalida si editas el config entre corridas). Errores abortan; claves desconocidas solo avisan. Si agregas una clave nueva de config, agrégala a `_SCHEMA` o saldrá como "desconocida". `profile.mode: revisar` + `scheduler.enabled` es error.
+- `logs.py::setup_logging()` reemplaza `sys.stdout` por un tee (consola + archivo). Se activa después del menú de questionary. `log_exception()` escribe tracebacks solo al archivo.
 - Si `debugger_address` está seteado pero no hay navegador escuchando ahí, `run_once()` aborta antes de crear el driver (`debugger_is_available`) — no lanza navegador nuevo como fallback.
 - `session_dir` solo se usa cuando NO hay `debugger_address` (perfiles persistentes y modo "adjuntarse a navegador abierto" son mutuamente excluyentes).
-- `max_postulaciones_dia: 999` + `occ_max_scan_per_keyword: 999` en `config.yaml` actual = límites prácticamente desactivados; cuidado si se reactivan pruebas con esta config tal cual.
-- `controlled_mode: false` en `config.yaml` actual difiere del ejemplo (`true`) — modo menos conservador.
+- `config.yaml` local: límites bajados el 2026-12-20 de 999/999 a `max_postulaciones_dia: 40`, `occ_max_scan_per_keyword: 60`, `controlled_mode: true` (respaldo en `config.yaml.bak-2026-12-20`, gitignored). `controlled_mode` solo decide el tope de escaneo: `true` usa `occ_max_scan_per_keyword`; `false` usa `max(25|30, max_apps*8)`. `validate_config` avisa si algún límite pasa de 100.
 - El CSV de postulaciones (`postulaciones.csv`) es la fuente de verdad para la cuota diaria entre corridas del scheduler; si se borra o cambia de ruta, la cuota se resetea de facto.
 - `chambaflow/driver.py::log_postulacion()` escribe con header `Fecha, Hora, Sitio, Keyword, Vacante, Empresa, Status` (`Fecha`/`Hora` separados; antes era una sola columna `Fecha` con fecha+hora). Si detecta el header viejo (`Fecha, Sitio, Vacante, Empresa, Status`) migra el archivo in-place (deja `.bak` antes de tocarlo) — `_migrate_legacy_csv()`, se dispara en cada llamada a `log_postulacion()` pero es no-op una vez migrado. `count_postulaciones_hoy()` sigue funcionando igual porque `Fecha` ahora es exactamente `%Y-%m-%d` (antes bastaba con el prefijo).
 - `tu_cv.pdf` puede ser un archivo placeholder de texto plano generado automáticamente si no existe — no asumir que siempre es un PDF real al depurar el flujo de subida de CV.
@@ -129,7 +137,7 @@ Algunas vacantes abren tras "Postularme" un modal conversacional (`#kq-conversat
 - `chambaflow/bots/base.py::WizardApplyMixin._capture_apply_failure_debug` nombra logs/screenshots vía `self.sitio.lower()` (`"computrabajo_apply_failures.log"`, `"indeed_apply_failures.log"`) — si se cambia `sitio` en una subclase, cambian esos nombres de archivo.
 - `chambaflow/browser_detect.py` solo detecta binarios instalados (para informar en pantalla vía `print_browser_status()`); NO cambia `config.yaml` ni fuerza el `browser` a usar — es meramente informativo por decisión explícita.
 - `chambaflow/cli.py::print_welcome_banner()` elige entre wordmark ASCII completo (86 cols, con fondo de estrellas blancas vía `_render_on_starfield()`) o título compacto "ChambaFlow" según `console.size.width`, porque en terminales angostas (~80 cols, default en muchas consolas Windows) rich envolvía el wordmark carácter por carácter y salía ilegible. Si se edita el ASCII art, revalidar ambos anchos.
-- `tests/` (pytest) cubre solo lógica pura sin Selenium/red: `RelevanceFilter`, `JobAnalyzer`, `chambaflow/state.py`, `chambaflow/browser_detect.py`, migración de CSV en `chambaflow/driver.py`, y `BotBase.is_logged_in()` (con un `FakeDriver` de prueba, sin navegador real). Los bots en sí (`bots/occ.py`, `computrabajo.py`, `indeed.py`) no tienen tests — dependen de DOM real y sesión logueada, no son mockeables sin falsificar demasiado.
+- `tests/` (pytest) cubre lógica sin Selenium/red: `RelevanceFilter`, `JobAnalyzer`, `QuestionAnswerer`, `state.py` (incl. escritura atómica y poda), `browser_detect.py`, CSV/`release_driver` en `driver.py`, `validate_config`, `logs.py`, dedupe entre sitios, `PagedSearchMixin` y `diagnose` (con sitios falsos), y `BotBase.is_logged_in()`. Los selectores de cada bot siguen sin test: dependen de DOM real. Para verificarlos usar `chambaflow diagnose` con sesión abierta; `--guardar-html` deja HTML en `diagnostico/` que puede convertirse en fixture (revisar datos personales antes de commitear).
 
 ## Comandos útiles
 
@@ -137,6 +145,8 @@ Algunas vacantes abren tras "Postularme" un modal conversacional (`#kq-conversat
 python -u main.py                          # menú interactivo
 python -u main.py --sitios occ,computrabajo # sin menú
 python -u main.py --dry-run                 # simula sin postular real (loguea "Simulado" en CSV)
+chambaflow config check                     # valida config.yaml
+chambaflow diagnose --sitio indeed          # verifica selectores contra la sesión real, sin postular
 ./scripts/run_occ.sh                        # mac: abre Brave debug + corre OCC
 ```
 

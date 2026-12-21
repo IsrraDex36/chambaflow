@@ -50,10 +50,15 @@ chambaflow run --sitio occ --dry-run               # busca y postula
 chambaflow status                                   # cuota de hoy vs máxima
 chambaflow config show                              # imprime config.yaml
 chambaflow config edit                              # abre config.yaml en $EDITOR
+chambaflow config check                             # valida config.yaml (tipos, typos, combinaciones)
+chambaflow diagnose --sitio indeed                  # verifica selectores en tu sesión, sin postular
+chambaflow diagnose --guardar-html                  # además guarda HTML en diagnostico/ (fixtures)
 chambaflow run --sitio occ --sitio indeed           # sitios puntuales (repetible)
 chambaflow run --keyword "desarrollador python"     # fuerza keyword, ignora rotación
 chambaflow run --config otra_config.yaml            # otro archivo de config
 ```
+
+Cada corrida deja una copia de la consola con fecha/hora en `logs/chambaflow.log` (rotativo; `log_dir: ""` lo desactiva). Las rutas relativas de `config.yaml` (CSV, estado, CV, `screenshots/`) se resuelven desde la carpeta del propio `config.yaml`, no desde donde lances el comando.
 
 ## Abrir el navegador en modo depuración
 

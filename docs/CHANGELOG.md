@@ -2,6 +2,16 @@
 
 ## Cambios recientes
 
+- **Estado sin pérdidas**: `chambaflow_state.yaml` se escribe de forma atómica (temporal + `os.replace`) y se guarda tras cada keyword y en `finally`. Antes solo se guardaba si la corrida terminaba bien: un error o Ctrl+C perdía las firmas de dedupe y el bot podía volver a postular a la misma vacante.
+- **No cierra tu navegador**: en modo `debugger_address` el bot ya no llama `driver.quit()` (podía cerrar pestañas o el navegador del usuario); solo detiene chromedriver (`driver.py::release_driver`).
+- **Validación de `config.yaml`** (`config.py::validate_config`, comando `chambaflow config check`): errores de tipo, sitios/navegador/`profile.mode`/`english_level` inexistentes, horario del scheduler, `profile.mode: revisar` con scheduler (dejaba colgado el loop). Claves desconocidas avisan con sugerencia (`max_postulacion_dia` → `max_postulaciones_dia`). Un `profile.mode` con typo antes se volvía `auto` en silencio y postulaba. YAML vacío ya no truena.
+- **Log persistente**: `logs/chambaflow.log` (2 MB × 5) con todo lo que sale en consola más tracebacks de errores inesperados. Clave opcional `log_dir`.
+- **Dedupe en los tres sitios y entre sitios**: la firma título+empresa pasa de `BotOCC` a `BotBase`; postular en OCC evita duplicar la misma vacante en Indeed/Computrabajo. Las firmas viejas se podan al arrancar.
+- **`PagedSearchMixin`**: el bucle de búsqueda de Computrabajo e Indeed (copiado en ambos) vive en `bots/base.py` con hooks por sitio. Mismo orden de pasos y selectores.
+- **`chambaflow diagnose`**: verifica en solo lectura los selectores de cada sitio contra la sesión real; `--guardar-html` guarda fixtures en `diagnostico/`.
+- **Rutas relativas a la carpeta de `config.yaml`**: `run`/`status`/`diagnose` cambian el cwd ahí; lanzar desde otra carpeta ya no dispersa CSV/estado ni reinicia la cuota.
+- `except:` pelones en bots → `except Exception` (Ctrl+C ya corta siempre).
+
 - **`pyproject.toml` como única fuente de versiones pineadas**: `requirements.txt` se elimina (duplicaba las mismas versiones a mano). CI (`.github/workflows/tests.yml`) y docs (`CONTRIBUTING.md`, `README_OCC.md`) ahora instalan con `pip install -e ".[dev]"` (el extra `dev` trae `pytest`).
 
 - **CLI instalable con Typer** (`chambaflow/cli.py`, reemplaza `argparse`): entry point `chambaflow` vía `pyproject.toml` (`pip install -e .`). Comandos `run` (`--sitio` repetible, `--dry-run`, `--keyword` para forzar una búsqueda puntual sin tocar la rotación), `status` (cuota + última postulación), `config show`/`config edit`. `--dry-run` usa `postulaciones_dryrun.csv` en vez del CSV real por default (salvo `--config` explícito), y avisa en consola si de todos modos va a usar un navegador real ya conectado por `debugger_address`.
