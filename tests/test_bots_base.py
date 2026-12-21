@@ -60,3 +60,66 @@ def test_is_logged_in_none_when_no_login_check_url(monkeypatch):
 
     bot = BotSinLogin(FakeDriver("cerrar sesión"))
     assert bot.is_logged_in() is None
+
+
+class LoginDriver:
+    def __init__(self, page_text, clicks=True, new_tab=False):
+        self.page_text = page_text
+        self.clicks = clicks
+        self.new_tab = new_tab
+        self.window_handles = ["main"]
+        self.switched = None
+        self.visited = []
+
+    def get(self, url):
+        self.visited.append(url)
+
+    def execute_script(self, script, *args):
+        if args:  # búsqueda del link de login
+            if self.clicks and self.new_tab:
+                self.window_handles = ["main", "login"]
+            return self.clicks
+        return self.page_text
+
+    @property
+    def switch_to(self):
+        drv = self
+
+        class _S:
+            def window(self, h):
+                drv.switched = h
+        return _S()
+
+
+def test_current_page_login_state_does_not_navigate(monkeypatch):
+    monkeypatch.setattr(base, "get_random_delay", lambda *a, **k: None)
+    drv = LoginDriver("hola | cerrar sesión")
+    bot = BotOCC(drv)
+    assert bot.current_page_login_state() is True
+    assert drv.visited == []
+
+
+def test_open_login_page_clicks_link_and_follows_new_tab(monkeypatch):
+    monkeypatch.setattr(base, "get_random_delay", lambda *a, **k: None)
+    drv = LoginDriver("", clicks=True, new_tab=True)
+    bot = BotOCC(drv)
+    assert bot.open_login_page() is True
+    assert drv.visited == [BotOCC.LOGIN_CHECK_URL]
+    assert drv.switched == "login"
+
+
+def test_open_login_page_uses_direct_url_when_defined(monkeypatch):
+    monkeypatch.setattr(base, "get_random_delay", lambda *a, **k: None)
+
+    class ConLoginUrl(BotOCC):
+        LOGIN_URL = "https://example.test/login"
+
+    drv = LoginDriver("")
+    assert ConLoginUrl(drv).open_login_page() is True
+    assert drv.visited == ["https://example.test/login"]
+
+
+def test_open_login_page_false_when_no_link(monkeypatch):
+    monkeypatch.setattr(base, "get_random_delay", lambda *a, **k: None)
+    drv = LoginDriver("", clicks=False)
+    assert BotOCC(drv).open_login_page() is False

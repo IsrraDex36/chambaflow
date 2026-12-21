@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import sys
+from contextlib import contextmanager
 from logging.handlers import RotatingFileHandler
 
 LOGGER_NAME = "chambaflow"
@@ -38,9 +39,12 @@ class _TeeStream:
         self._stream = stream
         self._log = log
         self._buffer = ""
+        self.paused = False
 
     def write(self, data):
         written = self._stream.write(data)
+        if self.paused:
+            return written
         try:
             self._buffer += data
             while "\n" in self._buffer:
@@ -99,3 +103,23 @@ def log_exception(message: str):
     )
     for h in file_handlers:
         h.handle(record)
+
+
+@contextmanager
+def pause_capture():
+    """
+    Deja de copiar la consola al log mientras dura el bloque. Para prompts
+    interactivos (questionary redibuja la pantalla con secuencias de cursor
+    que en el archivo serían basura).
+    """
+    stream = sys.stdout
+    if not isinstance(stream, _TeeStream):
+        yield
+        return
+    stream.flush()
+    previous, stream.paused = stream.paused, True
+    try:
+        yield
+    finally:
+        stream._buffer = ""
+        stream.paused = previous

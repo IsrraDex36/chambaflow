@@ -35,11 +35,18 @@ Deja el comando `chambaflow` disponible (`chambaflow --help`).
 ```bash
 chambaflow status                 # 1. genera config.yaml si no existe
 # edita config.yaml: debugger_address, sitios, keywords
-./scripts/run_occ.sh              # 2. abre Brave en modo debug
-#    ... inicia sesión a mano ...
-chambaflow run --dry-run          # 3. corrida de prueba, no postula real
-chambaflow run                    # 4. corrida real
+chambaflow run --dry-run          # 2. corrida de prueba, no postula real
+chambaflow run                    # 3. corrida real
 ```
+
+`chambaflow run` en una terminal:
+
+1. Muestra un menú con los sitios de `sitios` ya marcados y un resumen de la corrida (búsquedas, cuota, modo de análisis, navegador). Pregunta antes de abrir nada.
+2. Si `debugger_address` es local y no hay navegador escuchando, abre Brave/Chrome en modo depuración (`auto_launch_browser: false` lo desactiva).
+3. Revisa la sesión de cada sitio. Si falta, abre su pantalla de inicio de sesión y **espera** a que entres: lo detecta solo o presionas Enter. Pasados `login_wait_min` minutos (default 10) salta ese sitio.
+4. Con todas las sesiones listas, busca y postula sin pedirte nada más.
+
+Sin terminal interactiva (scheduler en segundo plano, salida redirigida) no hay menú ni espera: un sitio sin sesión se salta.
 
 > `--dry-run` no aísla el navegador: si `debugger_address` apunta a uno real, navega ahí (avisa en consola). Para probar sin riesgo, cierra ese navegador o usa `debugger_address: ""`.
 

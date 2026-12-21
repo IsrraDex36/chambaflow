@@ -14,6 +14,9 @@ import typer
 from chambaflow.driver import setup_driver, log_postulacion, cleanup_old_screenshots, release_driver
 from chambaflow.config import load_config, ensure_config_exists, validate_config, ConfigError
 from chambaflow.logs import setup_logging, log_exception
+from chambaflow import ui
+from chambaflow.launcher import can_auto_launch, launch_debug_browser
+from chambaflow.login import login_phase, is_interactive
 from chambaflow.browser_detect import detect_os, detect_available_browsers
 from chambaflow.state import (
     normalize_keywords,
@@ -85,46 +88,6 @@ def _render_on_starfield(lines, density=0.10, pad_top=0, pad_bottom=0, min_width
     return text, width
 
 
-def choose_sitios_interactive():
-    """
-    Menú en consola minimalista:
-    - Lista simple de sitios disponibles.
-    - ESPACIO para marcar/desmarcar, ENTER para confirmar.
-    Devuelve lista de sitios elegidos o None para usar config.yaml.
-    """
-    try:
-        import questionary
-        print()
-        print("────────────────────────")
-        print(" Sitios disponibles")
-        print("────────────────────────")
-        print("Espacio = marcar/desmarcar · Enter = confirmar")
-        print("Si no marcas ninguno o cancelas (Ctrl+C), se usa la lista 'sitios' de config.yaml.")
-        print()
-
-        choices = [
-            questionary.Choice(title=f"  {s}", value=s)
-            for s in SITIOS_DISPONIBLES
-        ]
-        seleccion = questionary.checkbox(
-            "  ¿Qué sitio(s) quieres ejecutar?",
-            choices=choices,
-            instruction="  ",
-        ).ask()
-        if seleccion is None:
-            return None
-        if not seleccion:
-            print("  Nada seleccionado; se usará config.yaml.")
-            return None
-        return seleccion
-    except ImportError:
-        print("  Instala 'questionary' para el menú con Espacio/Enter: pip install questionary")
-        print("  Usando config.yaml.")
-        return None
-    except (KeyboardInterrupt, EOFError):
-        print()
-        return None
-
 
 def debugger_is_available(debugger_address):
     if not debugger_address:
@@ -168,14 +131,29 @@ def enter_project_dir(config_path):
 DRY_RUN_CSV = "postulaciones_dryrun.csv"
 
 
-def run_once(config_path, sitios_override=None, dry_run=False, keyword_override=None, isolate_dry_run_csv=False):
+def run_once(
+    config_path,
+    sitios_override=None,
+    dry_run=False,
+    keyword_override=None,
+    isolate_dry_run_csv=False,
+    interactive=False,
+    confirm=False,
+):
+    """
+    Una corrida completa. Devuelve el total de postulaciones (0 si no arrancó).
+
+    interactive: hay alguien en la consola; si un sitio no tiene sesión, se
+      abre su login y se espera (chambaflow/login.py) en vez de saltarlo.
+    confirm: muestra el resumen de la corrida y pregunta antes de abrir nada.
+    """
     # Se revalida en cada corrida: con scheduler, config.yaml puede editarse
     # entre ejecuciones. Los avisos ya se mostraron al arrancar `run`.
     try:
         config = load_checked_config(config_path, show_warnings=False)
     except ConfigError as e:
         print(f"No se ejecuta: {e}")
-        return
+        return 0
     keywords = normalize_keywords(config.get('keywords', []))
     sitios = sitios_override if sitios_override is not None else config.get('sitios', [])
 
@@ -205,10 +183,11 @@ def run_once(config_path, sitios_override=None, dry_run=False, keyword_override=
         )
     if unlimited_daily:
         remaining_quota = 10**9
-        print("Cuota diaria: desactivada (sin límite por sesión).")
+        if not confirm:
+            print("Cuota diaria: desactivada (sin límite por sesión).")
     else:
         remaining_quota = max(0, max_dia_cfg - used_today)
-        if count_from_csv:
+        if count_from_csv and not confirm:
             print(
                 f"Cuota diaria (CSV): {used_today}/{max_dia_cfg} hoy · "
                 f"restantes en esta sesión: {remaining_quota}"
@@ -248,15 +227,62 @@ def run_once(config_path, sitios_override=None, dry_run=False, keyword_override=
     profile_cfg = config.get('profile') or {}
     if not session_dir:
         session_dir = "session_data_chrome" if str(browser).lower() == "chrome" else "session_data_brave"
+    auto_launch = bool(config.get('auto_launch_browser', True))
+    login_wait_min = float(config.get('login_wait_min', 10))
 
-    print(f"Iniciando bot... Dry run: {dry_run}")
+    if keyword_override:
+        kw_list = [keyword_override]
+    elif keywords and rotate_keywords:
+        kw_list = rotate_keyword_list(keywords, keyword_offset)
+    else:
+        kw_list = list(keywords)
+
+    if confirm:
+        notes = []
+        if dry_run and debugger_address:
+            notes.append("Dry-run: no envía postulaciones, pero sí navega en tu navegador real.")
+        if not os.path.exists(cv_path):
+            notes.append("Sin archivo de CV: solo importa si un sitio pide subir uno nuevo.")
+        if remaining_quota <= 0:
+            notes.append("La cuota de hoy ya está completa: no se va a postular.")
+        profile_mode = str(profile_cfg.get('mode', 'auto')) if profile_cfg.get('enabled') else "solo título"
+        mode_desc = {
+            "auto": "auto (postula si pasa el análisis)",
+            "analizar": "analizar (NO postula, solo registra)",
+            "revisar": "revisar (te pregunta s/N por vacante)",
+        }.get(profile_mode, profile_mode)
+        kw_preview = ", ".join(kw_list[:4]) + (f" … (+{len(kw_list) - 4})" if len(kw_list) > 4 else "")
+        quota_desc = (
+            "sin límite" if unlimited_daily
+            else f"{remaining_quota} restantes · {used_today}/{max_dia_cfg} hoy"
+        )
+        ui.show_run_summary(
+            [
+                ("Sitios", " · ".join(ui.SITIOS_INFO.get(x, (x,))[0] for x in sitios) or "(ninguno)"),
+                ("Búsquedas", f"{len(kw_list)} · {kw_preview}" if kw_list else "(ninguna en config.yaml)"),
+                ("Cuota", quota_desc),
+                ("Análisis", mode_desc),
+                ("Navegador", f"{str(browser).capitalize()} · {debugger_address or 'perfil propio'}"),
+                ("Modo", "DRY-RUN (simulado)" if dry_run else "real"),
+            ],
+            notes,
+        )
+        if not sitios:
+            ui.error("No hay sitios elegidos.")
+            return 0
+        if not ui.confirm_start():
+            ui.info("Cancelado; no se abrió nada.")
+            return 0
+        ui.step(1, "Navegador")
+    else:
+        print(f"Iniciando bot... Dry run: {dry_run}")
 
     screenshots_retention_days = int(config.get('screenshots_retention_days', 30))
     removed = cleanup_old_screenshots(max_age_days=screenshots_retention_days)
     if removed:
         print(f"Limpieza: {removed} captura(s) de más de {screenshots_retention_days} días borrada(s) de screenshots/.")
 
-    if not os.path.exists(cv_path):
+    if not os.path.exists(cv_path) and not confirm:
         print(
             f"ℹ No hay archivo en '{cv_path}' (clave 'cv_path'). No pasa nada si ya tienes tu CV "
             f"cargado en el perfil de cada sitio — cv_path solo se usa como respaldo si un sitio "
@@ -264,11 +290,21 @@ def run_once(config_path, sitios_override=None, dry_run=False, keyword_override=
         )
 
     if debugger_address and not debugger_is_available(debugger_address):
-        print(f"Error: no se detectó navegador en {debugger_address}.")
-        print("Primero abre Brave/Chrome en modo depuración y luego ejecuta el bot.")
-        return
+        launched = False
+        if auto_launch and can_auto_launch(debugger_address):
+            ui.info(f"No hay navegador en {debugger_address}; abriendo {str(browser).capitalize()} en modo depuración…")
+            launched, msg = launch_debug_browser(
+                browser, debugger_address, session_dir, is_available=debugger_is_available
+            )
+            (ui.ok if launched else ui.error)(msg)
+        if not launched:
+            print(f"Error: no se detectó navegador en {debugger_address}.")
+            print("Primero abre Brave/Chrome en modo depuración y luego ejecuta el bot.")
+            return 0
+    elif confirm and debugger_address:
+        ui.ok(f"Navegador detectado en {debugger_address}.")
 
-    if dry_run and debugger_address:
+    if dry_run and debugger_address and not confirm:
         print(
             f"⚠ [DRY-RUN] No se van a enviar postulaciones reales, pero SÍ se va a usar tu navegador "
             f"real ya abierto en {debugger_address} (va a navegar y buscar ahí). Para probar sin tocar "
@@ -351,30 +387,25 @@ def run_once(config_path, sitios_override=None, dry_run=False, keyword_override=
             )
 
         total_aplicaciones = 0
-        if keyword_override:
-            kw_list = [keyword_override]
-        elif keywords and rotate_keywords:
-            kw_list = rotate_keyword_list(keywords, keyword_offset)
-        else:
-            kw_list = list(keywords)
+        apps_por_sitio = {bot.sitio: 0 for bot in bots}
 
+        # Todas las sesiones primero: si falta alguna se abre su login y se
+        # espera; después el resto de la corrida queda desatendida.
+        if confirm:
+            ui.step(2, "Sesiones")
+        bots = login_phase(bots, interactive=interactive, timeout_s=login_wait_min * 60)
+        if not bots:
+            ui.error("Ningún sitio con sesión iniciada; no hay nada que hacer.")
+            return 0
+
+        if confirm:
+            ui.step(3, "Búsqueda y postulación")
         if keyword_override:
             print(f"Búsqueda forzada por --keyword: {keyword_override}")
         elif rotate_keywords and keywords:
             print(f"Búsquedas en orden (rotación offset={keyword_offset}): {', '.join(kw_list)}")
 
         for bot in bots:
-            logged_in = bot.is_logged_in()
-            if logged_in is False:
-                print(
-                    f"[{bot.sitio}] No hay sesión iniciada en {bot.sitio}. "
-                    f"Abre esa pestaña, inicia sesión manualmente y vuelve a correr el bot. "
-                    f"Saltando {bot.sitio}."
-                )
-                continue
-            if logged_in is None:
-                print(f"[{bot.sitio}] No se pudo confirmar si hay sesión iniciada; continuando de todas formas.")
-
             for keyword in kw_list:
                 if remaining_quota <= 0 or total_aplicaciones >= remaining_quota:
                     if remaining_quota <= 0:
@@ -385,6 +416,7 @@ def run_once(config_path, sitios_override=None, dry_run=False, keyword_override=
                     keyword, cv_path, remaining_quota - total_aplicaciones
                 )
                 total_aplicaciones += apps
+                apps_por_sitio[bot.sitio] = apps_por_sitio.get(bot.sitio, 0) + apps
                 # Guardado incremental: si la corrida muere en la siguiente
                 # keyword, ya quedan persistidas las firmas de dedupe de OCC
                 # y el avance de rotación hasta aquí.
@@ -402,6 +434,15 @@ def run_once(config_path, sitios_override=None, dry_run=False, keyword_override=
                         )
             if remaining_quota <= 0 or total_aplicaciones >= remaining_quota:
                 break
+
+        if confirm:
+            etiqueta = "simuladas" if dry_run else "enviadas"
+            ui.final_summary(
+                [(f"Postulaciones {etiqueta}", str(total_aplicaciones))]
+                + [(sitio, str(n)) for sitio, n in apps_por_sitio.items()]
+                + [("Registro", csv_log)]
+            )
+        return total_aplicaciones
 
     finally:
         # En finally (no solo al terminar bien): un error o Ctrl+C a la mitad
@@ -526,15 +567,14 @@ def run(
     print_welcome_banner()
     print_browser_status(cfg)
 
+    interactive = is_interactive()
     sitios_override = None
     if sitio:
         sitios_override = [s.value for s in sitio]
-    else:
-        elegidos = choose_sitios_interactive()
+    elif interactive:
+        elegidos = ui.choose_sitios(SITIOS_DISPONIBLES, cfg.get('sitios') or [])
         if elegidos is not None:
             sitios_override = elegidos
-            print(f"  → Ejecutando: {', '.join(sitios_override)}")
-        print()
 
     # Después del menú: questionary dibuja directo en la terminal y no hace
     # falta guardar esas pantallas en el log.
@@ -550,6 +590,7 @@ def run(
             run_once(
                 config_path, sitios_override, dry_run=dry_run, keyword_override=keyword,
                 isolate_dry_run_csv=isolate_dry_run_csv,
+                interactive=interactive, confirm=interactive,
             )
         except Exception:
             log_exception("Corrida terminada por error inesperado")
@@ -573,9 +614,12 @@ def run(
                 print(f"[{now.strftime('%Y-%m-%d %H:%M:%S')}] Ejecución #{run_number}")
                 print(f"{'='*60}")
                 try:
+                    # Resumen + confirmación solo en la primera ejecución; la
+                    # espera de login sí aplica siempre que haya consola.
                     run_once(
                         config_path, sitios_override, dry_run=dry_run, keyword_override=keyword,
                         isolate_dry_run_csv=isolate_dry_run_csv,
+                        interactive=interactive, confirm=interactive and run_number == 1,
                     )
                 except Exception as e:
                     print(f"Error en ejecución #{run_number}: {e}")

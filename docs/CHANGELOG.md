@@ -2,6 +2,10 @@
 
 ## Cambios recientes
 
+- **Entrada de `chambaflow run` rediseñada** (`chambaflow/ui.py`): menú con los sitios de config ya marcados, panel de resumen (sitios, búsquedas, cuota, modo de análisis, navegador, avisos) con confirmación, pasos numerados (Navegador → Sesiones → Búsqueda) y resumen final por sitio.
+- **Espera de inicio de sesión** (`chambaflow/login.py`): si un sitio no tiene sesión, el bot abre su pantalla de login y espera hasta `login_wait_min` (default 10 min). Lo detecta solo leyendo la página actual sin navegar, para no borrar el formulario, o con Enter. Todas las sesiones se resuelven antes de empezar a postular. Antes saltaba el sitio y había que volver a correr el bot.
+- **Abre el navegador solo** (`chambaflow/launcher.py`): con `debugger_address` local y sin navegador escuchando, lanza Brave/Chrome con `--remote-debugging-port` y el perfil de `session_dir`, igual que `scripts/run_occ.sh`. `auto_launch_browser: false` vuelve al comportamiento anterior (abortar).
+
 - **Estado sin pérdidas**: `chambaflow_state.yaml` se escribe de forma atómica (temporal + `os.replace`) y se guarda tras cada keyword y en `finally`. Antes solo se guardaba si la corrida terminaba bien: un error o Ctrl+C perdía las firmas de dedupe y el bot podía volver a postular a la misma vacante.
 - **No cierra tu navegador**: en modo `debugger_address` el bot ya no llama `driver.quit()` (podía cerrar pestañas o el navegador del usuario); solo detiene chromedriver (`driver.py::release_driver`).
 - **Validación de `config.yaml`** (`config.py::validate_config`, comando `chambaflow config check`): errores de tipo, sitios/navegador/`profile.mode`/`english_level` inexistentes, horario del scheduler, `profile.mode: revisar` con scheduler (dejaba colgado el loop). Claves desconocidas avisan con sugerencia (`max_postulacion_dia` → `max_postulaciones_dia`). Un `profile.mode` con typo antes se volvía `auto` en silencio y postulaba. YAML vacío ya no truena.

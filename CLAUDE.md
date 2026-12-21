@@ -20,6 +20,9 @@ chambaflow/
   filters.py             # RelevanceFilter — filtro de relevancia por título, ÚNICO (antes triplicado)
   answers.py             # QuestionAnswerer — responde preguntas filtro de reclutadores (bloque `answers`)
   analyzer.py            # JobAnalyzer — analiza la DESCRIPCIÓN contra `profile` (skills, años, inglés, modalidad, sueldo)
+  ui.py                  # pantallas rich de `run`: menú de sitios, resumen+confirmación, pasos, mensajes de login, resumen final
+  login.py               # login_phase()/ensure_logged_in(): abre login del sitio y espera sesión (sondeo pasivo sin navegar, o Enter)
+  launcher.py            # launch_debug_browser(): abre Brave/Chrome con --remote-debugging-port si debugger_address es local y no responde
   logs.py                # setup_logging(): copia stdout a logs/chambaflow.log (rotativo) + log_exception()
   diagnose.py            # `chambaflow diagnose`: recorre en solo lectura búsqueda→card→descripción y reporta qué selector falla
   browser_detect.py      # detect_os(), find_browser_path(), detect_available_browsers() (mac/Windows/Linux)
@@ -53,17 +56,21 @@ docs/
 
 ```
 main.py → chambaflow.cli.main()
-  → choose_sitios_interactive() (menú questionary: Espacio/Enter) o --sitios en CLI
-  → run_once(args, config_path, sitios_override)
-      → load_config(config.yaml)                         # chambaflow/config.py
+  → ui.choose_sitios() (menú questionary, sitios de config preseleccionados; solo con TTY) o --sitio en CLI
+  → run_once(config_path, sitios_override, ..., interactive, confirm)
+      → load_checked_config(config.yaml)                  # chambaflow/config.py (valida esquema)
       → normalize_keywords()                              # chambaflow/state.py
       → calcula cuota restante del día (lee postulaciones.csv si daily_quota.count_from_csv)
-      → carga/rota offset de keywords (chambaflow_state.yaml)
+      → carga/rota offset de keywords (chambaflow_state.yaml), poda firmas de dedupe viejas
+      → [confirm] ui.show_run_summary() + ui.confirm_start()   # cancelar aquí no abre nada
+      → Paso 1: si debugger_address no responde → launcher.launch_debug_browser()
       → setup_driver()                                    # chambaflow/driver.py — conecta a debugger_address o lanza navegador propio
       → instancia BotOCC / BotComputrabajo / BotIndeed según `sitios`
-      → por cada bot, por cada keyword (en orden rotado): bot.search_and_apply(keyword, cv_path, cupo_restante)
-      → guarda nuevo offset de rotación en chambaflow_state.yaml
-      → driver.quit()
+      → Paso 2: login_phase(bots)                         # chambaflow/login.py — abre login y espera si falta sesión
+      → Paso 3: por cada bot con sesión, por cada keyword (en orden rotado): bot.search_and_apply(keyword, cv_path, cupo_restante)
+      → guarda estado tras cada keyword y en finally (atómico)
+      → [confirm] ui.final_summary()
+      → release_driver()                                  # quit() solo si el bot lanzó su propio navegador
   → si config.scheduler.enabled: bucle infinito que reintenta run_once() dentro de una ventana horaria, con pausa entre corridas (Ctrl+C para salir)
 ```
 
@@ -127,7 +134,11 @@ El estado se guarda tras cada keyword y en el `finally` de `run_once()`, con esc
 - `run`/`status`/`diagnose` hacen `chdir` a la carpeta de `config.yaml` (`cli.py::enter_project_dir`): todas las rutas relativas (CSV, estado, CV, `screenshots/`, `logs/`, `analisis.csv`...) se resuelven desde ahí, no desde el cwd de lanzamiento.
 - `config.py::validate_config()` corre al arrancar y en cada `run_once()` (el scheduler revalida si editas el config entre corridas). Errores abortan; claves desconocidas solo avisan. Si agregas una clave nueva de config, agrégala a `_SCHEMA` o saldrá como "desconocida". `profile.mode: revisar` + `scheduler.enabled` es error.
 - `logs.py::setup_logging()` reemplaza `sys.stdout` por un tee (consola + archivo). Se activa después del menú de questionary. `log_exception()` escribe tracebacks solo al archivo.
-- Si `debugger_address` está seteado pero no hay navegador escuchando ahí, `run_once()` aborta antes de crear el driver (`debugger_is_available`) — no lanza navegador nuevo como fallback.
+- Si `debugger_address` es local (`127.0.0.1`/`localhost`) y no responde, `run_once()` lanza el navegador con `launcher.launch_debug_browser()` usando `session_dir` como perfil (`auto_launch_browser`, default `true`). Si la dirección no es local, el lanzamiento falla, o `auto_launch_browser: false`, aborta antes de crear el driver.
+- `run_once(interactive, confirm)`: `interactive` = `sys.stdin.isatty()`. Con `interactive`, un sitio sin sesión abre su login y se espera (`login.py`); sin él, se salta como antes. `confirm` muestra el resumen y pregunta "¿Arranco?"; en el scheduler solo en la ejecución #1. Todas las sesiones se resuelven ANTES del bucle de keywords (`login_phase`), ya no dentro de él.
+- La espera de login sondea con `BotBase.current_page_login_state()` (lee `innerText` de la página actual, **no navega**: navegar borraría lo que el usuario escribe). Solo tras Enter se confirma con `is_logged_in()`, que sí navega al home. La tecla Enter se lee con `select` (POSIX) / `msvcrt` (Windows), sin hilos: un hilo colgado en `input()` se robaría el s/N de `profile.mode: revisar`.
+- `BotBase.open_login_page()`: usa `LOGIN_URL` si la subclase lo define; si no, abre `LOGIN_CHECK_URL` y hace clic en el primer link/botón visible con texto de `LOGIN_LINK_TEXTS` ("iniciar sesión", "ingresar"...). Si el link abre pestaña nueva, cambia a ella. Ningún bot define `LOGIN_URL` hoy: las URLs de login no están verificadas.
+- Los prompts de questionary corren dentro de `logs.pause_capture()` para no meter redibujados de pantalla al log.
 - `session_dir` solo se usa cuando NO hay `debugger_address` (perfiles persistentes y modo "adjuntarse a navegador abierto" son mutuamente excluyentes).
 - `config.yaml` local: límites bajados el 2026-12-20 de 999/999 a `max_postulaciones_dia: 40`, `occ_max_scan_per_keyword: 60`, `controlled_mode: true` (respaldo en `config.yaml.bak-2026-12-20`, gitignored). `controlled_mode` solo decide el tope de escaneo: `true` usa `occ_max_scan_per_keyword`; `false` usa `max(25|30, max_apps*8)`. `validate_config` avisa si algún límite pasa de 100.
 - El CSV de postulaciones (`postulaciones.csv`) es la fuente de verdad para la cuota diaria entre corridas del scheduler; si se borra o cambia de ruta, la cuota se resetea de facto.

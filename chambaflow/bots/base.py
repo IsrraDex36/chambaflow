@@ -52,6 +52,14 @@ class BotBase:
     LOGIN_CHECK_URL: str = ""
     LOGGED_OUT_SIGNALS: list[str] = []
     LOGGED_IN_SIGNALS: list[str] = []
+    # Para llevar al usuario a iniciar sesión (chambaflow/login.py): si hay
+    # LOGIN_URL se abre directo; si no, se abre LOGIN_CHECK_URL y se hace
+    # clic en el primer link/botón visible con alguno de LOGIN_LINK_TEXTS.
+    # Buscar el link por texto sobrevive a cambios de URL del portal.
+    LOGIN_URL: str = ""
+    LOGIN_LINK_TEXTS: list[str] = [
+        "iniciar sesión", "inicia sesión", "ingresar", "ingresa", "acceder", "sign in",
+    ]
 
     def __init__(
         self,
@@ -170,24 +178,76 @@ class BotBase:
         try:
             self.driver.get(self.LOGIN_CHECK_URL)
             get_random_delay(1.5, 2.5)
-            page_text = (
-                self.driver.execute_script(
-                    "return document.body ? document.body.innerText.toLowerCase() : '';"
-                )
-                or ""
-            )
+            page_text = self._current_page_text()
         except Exception as e:
             print(f"[{self.sitio}] No se pudo verificar sesión: {e}")
             return None
+        return self._classify_login_text(page_text)
 
+    def _current_page_text(self) -> str:
+        return (
+            self.driver.execute_script(
+                "return document.body ? document.body.innerText.toLowerCase() : '';"
+            )
+            or ""
+        )
+
+    def _classify_login_text(self, page_text: str) -> Optional[bool]:
         has_in = any(s in page_text for s in self.LOGGED_IN_SIGNALS)
         has_out = any(s in page_text for s in self.LOGGED_OUT_SIGNALS)
-
         if has_in and not has_out:
             return True
         if has_out and not has_in:
             return False
         return None
+
+    def current_page_login_state(self) -> Optional[bool]:
+        """
+        Como is_logged_in() pero SIN navegar: lee la página que el usuario
+        tiene abierta. Se usa para detectar el login mientras el usuario
+        escribe su contraseña (navegar ahí le borraría el formulario).
+        """
+        try:
+            return self._classify_login_text(self._current_page_text())
+        except Exception:
+            return None
+
+    def open_login_page(self) -> bool:
+        """Lleva el navegador a la pantalla de inicio de sesión del sitio. True si lo logró."""
+        try:
+            if self.LOGIN_URL:
+                self.driver.get(self.LOGIN_URL)
+                return True
+            if not self.LOGIN_CHECK_URL:
+                return False
+            self.driver.get(self.LOGIN_CHECK_URL)
+            get_random_delay(1.5, 2.5)
+            before = list(self.driver.window_handles)
+            clicked = self.driver.execute_script(
+                """
+                const texts = arguments[0];
+                const els = document.querySelectorAll('a, button, [role=button]');
+                for (const el of els) {
+                    const t = (el.innerText || el.textContent || '').trim().toLowerCase();
+                    if (!t || t.length > 40) continue;
+                    const r = el.getBoundingClientRect();
+                    if (r.width === 0 || r.height === 0) continue;
+                    if (texts.some(x => t.includes(x))) { el.click(); return true; }
+                }
+                return false;
+                """,
+                self.LOGIN_LINK_TEXTS,
+            )
+            if clicked:
+                get_random_delay(1.0, 2.0)
+                after = list(self.driver.window_handles)
+                new_tabs = [h for h in after if h not in before]
+                if new_tabs:  # el link abrió pestaña nueva (target=_blank)
+                    self.driver.switch_to.window(new_tabs[-1])
+            return bool(clicked)
+        except Exception as e:
+            print(f"[{self.sitio}] No se pudo abrir la página de inicio de sesión: {e}")
+            return False
 
 
 class PagedSearchMixin:
