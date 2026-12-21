@@ -90,6 +90,31 @@ def setup_driver(
         })
     return driver
 
+def release_driver(driver, attached=False):
+    """
+    Libera el driver al terminar una corrida.
+
+    - attached=False (el bot lanzó su propio navegador): driver.quit() normal,
+      cierra navegador y chromedriver.
+    - attached=True (adjuntado vía debugger_address a un navegador que abrió
+      el usuario): NO se llama quit(), porque manda DELETE /session y
+      chromedriver puede cerrar las pestañas o el navegador del usuario. Solo
+      se detiene el proceso chromedriver local; el navegador sigue abierto con
+      su sesión iniciada.
+    """
+    if driver is None:
+        return
+    if not attached:
+        driver.quit()
+        return
+    service = getattr(driver, "service", None)
+    if service is not None:
+        try:
+            service.stop()
+        except Exception as e:
+            print(f"⚠ No se pudo detener chromedriver: {e}")
+
+
 CSV_HEADER = ['Fecha', 'Hora', 'Sitio', 'Keyword', 'Vacante', 'Empresa', 'Status']
 _LEGACY_CSV_HEADER = ['Fecha', 'Sitio', 'Vacante', 'Empresa', 'Status']
 

@@ -11,7 +11,7 @@ from typing import List, Optional
 
 import typer
 
-from chambaflow.driver import setup_driver, log_postulacion, cleanup_old_screenshots
+from chambaflow.driver import setup_driver, log_postulacion, cleanup_old_screenshots, release_driver
 from chambaflow.config import load_config, ensure_config_exists
 from chambaflow.browser_detect import detect_os, detect_available_browsers
 from chambaflow.state import (
@@ -358,8 +358,11 @@ def run_once(config_path, sitios_override=None, dry_run=False, keyword_override=
         new_offset = _persist_state()
         if new_offset is not None and keyword_slots > 0:
             print(f"Rotación guardada: próximo inicio en offset {new_offset}.")
-        driver.quit()
-        print("Driver cerrado.")
+        release_driver(driver, attached=bool(debugger_address))
+        if debugger_address:
+            print(f"Driver liberado; tu navegador en {debugger_address} sigue abierto.")
+        else:
+            print("Driver cerrado.")
 
 
 def print_welcome_banner():
