@@ -11,6 +11,7 @@ class FakeDriver:
 
 class FakeOCC:
     sitio = "OCC"
+    blocked = False
 
     def __init__(self, driver, **kw):
         self.searched = []

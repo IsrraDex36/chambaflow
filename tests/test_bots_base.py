@@ -63,7 +63,8 @@ def test_is_logged_in_none_when_no_login_check_url(monkeypatch):
 
 
 class LoginDriver:
-    def __init__(self, page_text, clicks=True, new_tab=False):
+    def __init__(self, page_text, clicks=True, new_tab=False, challenge=False):
+        self.challenge = challenge
         self.page_text = page_text
         self.clicks = clicks
         self.new_tab = new_tab
@@ -75,6 +76,10 @@ class LoginDriver:
         self.visited.append(url)
 
     def execute_script(self, script, *args):
+        if "titles" in script:  # detección de reto anti-bot
+            return self.challenge
+        if "offsetParent !== null));" in script:  # LOGGED_OUT_CSS
+            return False
         if args:  # búsqueda del link de login
             if self.clicks and self.new_tab:
                 self.window_handles = ["main", "login"]

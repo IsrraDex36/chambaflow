@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 import unicodedata
 from datetime import datetime
 from typing import Any, Optional
@@ -42,6 +43,41 @@ def normalize_signature(title: str, company: str) -> str:
     return f"{norm(title)}|{norm(company)}"
 
 
+# ─────────────────────────────────────────────
+# Retos anti-bot ("no soy un robot", Cloudflare, hCaptcha, reCAPTCHA)
+#
+# El bot NO intenta resolverlos ni evitarlos: los detecta, avisa y espera a
+# que el usuario los resuelva a mano en el navegador (como el login). Sin
+# consola interactiva, o si pasa el tiempo, se deja de usar ese sitio en la
+# corrida. Verificado en vivo (2026-12-21): Indeed responde con la página
+# de Cloudflare "Verificación adicional requerida" (título "Un momento…")
+# incluso en un Chrome normal sin automatizar.
+# ─────────────────────────────────────────────
+
+CHALLENGE_TEXTS = [
+    "verificación adicional requerida",
+    "additional verification required",
+    "verifica que eres un ser humano",
+    "verify you are human",
+    "confirma que eres humano",
+    "no soy un robot",
+    "i'm not a robot",
+    "checking your browser",
+    "comprobando tu navegador",
+]
+CHALLENGE_TITLES = ["un momento", "just a moment", "attention required"]
+CHALLENGE_CSS = (
+    'iframe[src*="challenges.cloudflare.com"], [name="cf-turnstile-response"], '
+    '#challenge-form, #challenge-stage, '
+    'iframe[src*="hcaptcha.com"], iframe[src*="recaptcha"][src*="anchor"]'
+)
+CHALLENGE_WAIT_MIN_DEFAULT = 5
+
+
+class ChallengeBlocked(Exception):
+    """El sitio mostró un reto anti-bot y no se resolvió a tiempo."""
+
+
 class BotBase:
     sitio = "Sitio"
 
@@ -57,6 +93,9 @@ class BotBase:
     # clic en el primer link/botón visible con alguno de LOGIN_LINK_TEXTS.
     # Buscar el link por texto sobrevive a cambios de URL del portal.
     LOGIN_URL: str = ""
+    # Selectores CSS que, visibles, indican sesión NO iniciada (más fiables
+    # que el texto cuando el botón dice algo genérico como "Login").
+    LOGGED_OUT_CSS: list[str] = []
     LOGIN_LINK_TEXTS: list[str] = [
         "iniciar sesión", "inicia sesión", "ingresar", "ingresa", "acceder", "sign in",
     ]
@@ -73,6 +112,11 @@ class BotBase:
         state: Optional[dict] = None,
     ):
         self.driver = driver
+        # Lo activa cli.run_once cuando hay alguien en la consola: con eso los
+        # retos anti-bot se esperan en vez de abandonar el sitio.
+        self.interactive = False
+        self.challenge_wait_min = CHALLENGE_WAIT_MIN_DEFAULT
+        self.blocked = False  # True si un reto no se resolvió: el resto de la corrida salta el sitio
         self.dry_run = dry_run
         self.controlled_mode = controlled_mode
         self.max_scan_per_keyword = max(1, int(max_scan_per_keyword))
@@ -178,11 +222,17 @@ class BotBase:
         try:
             self.driver.get(self.LOGIN_CHECK_URL)
             get_random_delay(1.5, 2.5)
+            # Un reto anti-bot tapa la página (y suele decir "Iniciar sesión"
+            # en el header): sin resolverlo no se puede saber nada.
+            self.wait_if_challenge("revisar la sesión")
             page_text = self._current_page_text()
+            dom_out = self._dom_logged_out()
+        except ChallengeBlocked:
+            return None
         except Exception as e:
             print(f"[{self.sitio}] No se pudo verificar sesión: {e}")
             return None
-        return self._classify_login_text(page_text)
+        return self._classify_login_text(page_text, dom_out)
 
     def _current_page_text(self) -> str:
         return (
@@ -192,9 +242,23 @@ class BotBase:
             or ""
         )
 
-    def _classify_login_text(self, page_text: str) -> Optional[bool]:
+    def _dom_logged_out(self) -> bool:
+        if not self.LOGGED_OUT_CSS:
+            return False
+        try:
+            return bool(self.driver.execute_script(
+                """
+                return arguments[0].some(sel => [...document.querySelectorAll(sel)]
+                    .some(el => el.offsetParent !== null));
+                """,
+                self.LOGGED_OUT_CSS,
+            ))
+        except Exception:
+            return False
+
+    def _classify_login_text(self, page_text: str, dom_logged_out: bool = False) -> Optional[bool]:
         has_in = any(s in page_text for s in self.LOGGED_IN_SIGNALS)
-        has_out = any(s in page_text for s in self.LOGGED_OUT_SIGNALS)
+        has_out = dom_logged_out or any(s in page_text for s in self.LOGGED_OUT_SIGNALS)
         if has_in and not has_out:
             return True
         if has_out and not has_in:
@@ -208,9 +272,59 @@ class BotBase:
         escribe su contraseña (navegar ahí le borraría el formulario).
         """
         try:
-            return self._classify_login_text(self._current_page_text())
+            if self._challenge_present():
+                return None
+            return self._classify_login_text(self._current_page_text(), self._dom_logged_out())
         except Exception:
             return None
+
+    # ─────────────────────────────────────────────
+    # RETOS ANTI-BOT
+    # ─────────────────────────────────────────────
+
+    def _challenge_present(self) -> bool:
+        try:
+            return bool(self.driver.execute_script(
+                """
+                const [texts, titles, css] = arguments;
+                const title = (document.title || '').toLowerCase();
+                if (titles.some(t => title.startsWith(t))) return true;
+                if (document.querySelector(css)) return true;
+                const body = document.body ? document.body.innerText.toLowerCase().slice(0, 3000) : '';
+                return texts.some(t => body.includes(t));
+                """,
+                CHALLENGE_TEXTS, CHALLENGE_TITLES, CHALLENGE_CSS,
+            ))
+        except Exception:
+            return False
+
+    def wait_if_challenge(self, context: str = "") -> bool:
+        """
+        Si hay un reto anti-bot en pantalla, espera a que el usuario lo
+        resuelva a mano. True si no hay reto o se resolvió; si no, marca el
+        sitio como bloqueado y lanza ChallengeBlocked.
+        """
+        if not self._challenge_present():
+            return True
+        from chambaflow import ui
+        from chambaflow.login import enter_pressed
+
+        if not self.interactive:
+            ui.challenge_blocked(self.sitio, "no hay nadie en la consola para resolverlo")
+            self.blocked = True
+            raise ChallengeBlocked(self.sitio)
+
+        ui.challenge_waiting(self.sitio, context, self.challenge_wait_min)
+        deadline = time.monotonic() + self.challenge_wait_min * 60
+        while time.monotonic() < deadline:
+            enter_pressed(3.0)
+            if not self._challenge_present():
+                ui.challenge_cleared(self.sitio)
+                get_random_delay(1.5, 2.5)  # Cloudflare redirige a la página original
+                return True
+        ui.challenge_blocked(self.sitio, f"no se resolvió en {self.challenge_wait_min:.0f} min")
+        self.blocked = True
+        raise ChallengeBlocked(self.sitio)
 
     def open_login_page(self) -> bool:
         """Lleva el navegador a la pantalla de inicio de sesión del sitio. True si lo logró."""
@@ -267,6 +381,9 @@ class PagedSearchMixin:
 
     ITEM_ID_KEY: str = ""     # clave del id de vacante en cada item ("oi", "jk")
     WAIT_CARD_SEL: str = ""   # selector cuya presencia indica que cargó el listado
+    # Pausa (s) antes de abrir cada vacante. Ritmo de una persona leyendo
+    # el listado: menos peticiones seguidas al sitio.
+    JOB_DELAY: tuple[float, float] = (1.0, 2.0)
 
     # ── hooks (defaults = sin efecto) ──
 
@@ -307,10 +424,10 @@ class PagedSearchMixin:
             get_random_delay(0.8, 1.5)
             return True
         except TimeoutException:
-            src = (self.driver.page_source or "").lower()
-            if "captcha" in src or "robot" in src:
-                print(f"[{self.sitio}] ⚠️  CAPTCHA detectado. Esperando 30s...")
-                get_random_delay(28, 35)
+            # Antes: si el HTML decía "captcha"/"robot" dormía 30 s y se
+            # rendía. Ahora se espera a que el usuario resuelva el reto.
+            if self._challenge_present():
+                self.wait_if_challenge("cargar el listado")
                 return self._count_cards() > 0
             return False
 
@@ -325,10 +442,15 @@ class PagedSearchMixin:
         keyword_low = (keyword or "").lower()
         self.search_url = self._build_search_url(keyword)
 
+        if self.blocked:
+            print(f"[{self.sitio}] Sitio en pausa por un reto anti-bot sin resolver; se salta '{keyword}'.")
+            return 0
+
         try:
             print(f"[{self.sitio}] Buscando: {keyword}")
             self.driver.get(self.search_url)
             get_random_delay(2.5, 4.0)
+            self.wait_if_challenge(f"buscar '{keyword}'")
             self._on_page_loaded()
 
             if self.dry_run:
@@ -369,6 +491,10 @@ class PagedSearchMixin:
                     company = item.get("company") or ""
                     seen_ids.add(item_id)
 
+                    if item.get("already_applied"):
+                        print(f"[{self.sitio}] Ya postulado: {title}")
+                        continue
+
                     if self._skip_before_click(item, title):
                         continue
 
@@ -384,6 +510,7 @@ class PagedSearchMixin:
                         f"{title} — {company}"
                     )
 
+                    get_random_delay(*self.JOB_DELAY)
                     if not self._click_card(item_id, title):
                         print(f"[{self.sitio}] No se pudo abrir card: {title}")
                         continue
@@ -409,8 +536,11 @@ class PagedSearchMixin:
                 page_num += 1
                 self.driver.get(next_url)
                 get_random_delay(2.0, 3.5)
+                self.wait_if_challenge(f"pasar a la página {page_num}")
                 self._on_page_loaded()
 
+        except ChallengeBlocked:
+            print(f"[{self.sitio}] Se deja de usar {self.sitio} en esta corrida (reto anti-bot sin resolver).")
         except Exception as e:
             take_screenshot(self.driver, f"{self.sitio.lower()}_main_error")
             print(f"[{self.sitio}] Error principal: {e}")

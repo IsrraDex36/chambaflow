@@ -65,6 +65,12 @@ class BotComputrabajo(PagedSearchMixin, BotBase, WizardApplyMixin):
     sitio = "Computrabajo"
 
     LOGIN_CHECK_URL = "https://mx.computrabajo.com/"
+    # Verificado en vivo 2026-12-21: sin sesión el header muestra
+    # <span data-login-button-desktop>Login</span> (el texto "Login" no
+    # coincidía con ninguna señal y is_logged_in() daba None). El login vive
+    # en candidato.mx.computrabajo.com/acceso/.
+    LOGIN_URL = "https://candidato.mx.computrabajo.com/acceso/"
+    LOGGED_OUT_CSS = ["[data-login-button-desktop]"]
     LOGGED_OUT_SIGNALS = ["iniciar sesión", "regístrate", "crear cuenta"]
     LOGGED_IN_SIGNALS = ["cerrar sesión", "mi perfil", "mis postulaciones", "mis aplicaciones"]
 
@@ -190,11 +196,15 @@ class BotComputrabajo(PagedSearchMixin, BotBase, WizardApplyMixin):
                     );
                     const company = compEl ? compEl.innerText.trim() : '';
 
-                    // Ubicación: primer <span class="mr10"> dentro del 2.º <p>
-                    const locEl = card.querySelector('p.fs16 span.mr10');
+                    // Ubicación: <p class="fs16"> SIN .dFlex. El <p> con .dFlex
+                    // es el de empresa y su span.mr10 es la calificación
+                    // ("4.0"), que antes se leía como ubicación.
+                    const locP = card.querySelector('p.fs16:not(.dFlex)');
+                    const locEl = locP ? (locP.querySelector('span.mr10') || locP) : null;
                     const location = locEl ? locEl.innerText.trim() : '';
 
-                    // ¿Ya postulado?
+                    // ¿Ya postulado? El tag existe en todas las cards; solo
+                    // cuenta si NO tiene .hide (verificado en vivo).
                     const appliedTag = card.querySelector('[applied-offer-tag]');
                     const already = appliedTag
                         ? !appliedTag.classList.contains('hide')

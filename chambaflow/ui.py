@@ -170,6 +170,29 @@ def login_waiting(sitio: str, opened: bool, minutes: float):
     )
 
 
+def challenge_waiting(sitio: str, context: str, minutes: float):
+    body = Text.assemble(
+        (f"{sitio} pide verificar que eres una persona", "bold"),
+        (f" (al {context})" if context else "", ""),
+        (".\n", ""),
+        ("Resuélvelo tú en la ventana del navegador. El bot no toca el reto.\n", ""),
+        ("Sigo solo en cuanto desaparezca.\n", ""),
+        (f"Espero hasta {minutes:.0f} min; si no, dejo {sitio} por hoy.", "dim"),
+    )
+    console().print(
+        Panel(body, title="[bold]Verificación \"no soy un robot\"[/bold]", border_style="yellow",
+              padding=(1, 2), expand=False)
+    )
+
+
+def challenge_cleared(sitio: str):
+    ok(f"{_site(sitio)}: verificación resuelta, sigo.")
+
+
+def challenge_blocked(sitio: str, reason: str):
+    error(f"{_site(sitio)}: verificación anti-bot sin resolver ({reason}); dejo {sitio} por esta corrida.")
+
+
 def final_summary(rows: list[tuple[str, str]]):
     table = Table.grid(padding=(0, 2))
     table.add_column(style="dim", justify="right", no_wrap=True)
