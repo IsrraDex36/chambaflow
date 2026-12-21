@@ -86,3 +86,30 @@ def test_count_postulaciones_hoy_empty_file_returns_zero(tmp_path):
     csv_path = tmp_path / "vacio.csv"
     csv_path.write_text("", encoding="utf-8")
     assert count_postulaciones_hoy(str(csv_path)) == 0
+
+
+def test_save_run_state_is_atomic_on_failure(tmp_path, monkeypatch):
+    path = tmp_path / "state.yaml"
+    save_run_state(str(path), {"keyword_offset": 3, "occ_applied": ["a|b"]})
+
+    import chambaflow.state as state_mod
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("fallo a mitad de escritura")
+
+    monkeypatch.setattr(state_mod.yaml, "safe_dump", boom)
+    try:
+        save_run_state(str(path), {"keyword_offset": 99})
+    except RuntimeError:
+        pass
+
+    assert load_run_state(str(path)) == {"keyword_offset": 3, "occ_applied": ["a|b"]}
+    assert [p.name for p in tmp_path.iterdir()] == ["state.yaml"]
+
+
+def test_save_run_state_leaves_no_temp_files(tmp_path):
+    path = tmp_path / "state.yaml"
+    save_run_state(str(path), {"keyword_offset": 1})
+    save_run_state(str(path), {"keyword_offset": 2})
+    assert load_run_state(str(path)) == {"keyword_offset": 2}
+    assert [p.name for p in tmp_path.iterdir()] == ["state.yaml"]

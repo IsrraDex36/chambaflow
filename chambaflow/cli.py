@@ -11,8 +11,12 @@ from typing import List, Optional
 
 import typer
 
-from chambaflow.driver import setup_driver, log_postulacion, cleanup_old_screenshots
-from chambaflow.config import load_config, ensure_config_exists
+from chambaflow.driver import setup_driver, log_postulacion, cleanup_old_screenshots, release_driver
+from chambaflow.config import load_config, ensure_config_exists, validate_config, ConfigError
+from chambaflow.logs import setup_logging, log_exception
+from chambaflow import ui
+from chambaflow.launcher import can_auto_launch, launch_debug_browser
+from chambaflow.login import login_phase, is_interactive
 from chambaflow.browser_detect import detect_os, detect_available_browsers
 from chambaflow.state import (
     normalize_keywords,
@@ -20,6 +24,7 @@ from chambaflow.state import (
     load_run_state,
     save_run_state,
     count_postulaciones_hoy,
+    prune_seen_applications,
 )
 from chambaflow.bots.occ import BotOCC
 from chambaflow.bots.computrabajo import BotComputrabajo
@@ -83,46 +88,6 @@ def _render_on_starfield(lines, density=0.10, pad_top=0, pad_bottom=0, min_width
     return text, width
 
 
-def choose_sitios_interactive():
-    """
-    Menú en consola minimalista:
-    - Lista simple de sitios disponibles.
-    - ESPACIO para marcar/desmarcar, ENTER para confirmar.
-    Devuelve lista de sitios elegidos o None para usar config.yaml.
-    """
-    try:
-        import questionary
-        print()
-        print("────────────────────────")
-        print(" Sitios disponibles")
-        print("────────────────────────")
-        print("Espacio = marcar/desmarcar · Enter = confirmar")
-        print("Si no marcas ninguno o cancelas (Ctrl+C), se usa la lista 'sitios' de config.yaml.")
-        print()
-
-        choices = [
-            questionary.Choice(title=f"  {s}", value=s)
-            for s in SITIOS_DISPONIBLES
-        ]
-        seleccion = questionary.checkbox(
-            "  ¿Qué sitio(s) quieres ejecutar?",
-            choices=choices,
-            instruction="  ",
-        ).ask()
-        if seleccion is None:
-            return None
-        if not seleccion:
-            print("  Nada seleccionado; se usará config.yaml.")
-            return None
-        return seleccion
-    except ImportError:
-        print("  Instala 'questionary' para el menú con Espacio/Enter: pip install questionary")
-        print("  Usando config.yaml.")
-        return None
-    except (KeyboardInterrupt, EOFError):
-        print()
-        return None
-
 
 def debugger_is_available(debugger_address):
     if not debugger_address:
@@ -133,11 +98,62 @@ def debugger_is_available(debugger_address):
     except (urllib.error.URLError, TimeoutError, ValueError):
         return False
 
+def load_checked_config(config_path, show_warnings=True):
+    """
+    Carga config.yaml y lo valida. Errores -> imprime y lanza ConfigError
+    (el bot no debe arrancar con esa config). Avisos -> imprime y sigue.
+    """
+    cfg = load_config(config_path)
+    errors, warnings = validate_config(cfg)
+    if show_warnings:
+        for w in warnings:
+            print(f"⚠ config: {w}")
+    if errors:
+        for e in errors:
+            print(f"✗ config: {e}")
+        raise ConfigError(f"{len(errors)} error(es) en '{config_path}'.")
+    return cfg
+
+
+def enter_project_dir(config_path):
+    """
+    Cambia el cwd a la carpeta de config.yaml. Todas las rutas relativas
+    (postulaciones.csv, chambaflow_state.yaml, tu_cv.pdf, screenshots/,
+    analisis.csv, respuestas_kq.csv...) quedan junto al config, sin importar
+    desde dónde se lance el comando. Antes dependían del cwd: correr desde
+    otra carpeta dispersaba los datos y reiniciaba la cuota diaria.
+    """
+    project_dir = os.path.dirname(os.path.abspath(config_path))
+    if project_dir and os.path.isdir(project_dir) and os.getcwd() != project_dir:
+        os.chdir(project_dir)
+
+
 DRY_RUN_CSV = "postulaciones_dryrun.csv"
 
 
-def run_once(config_path, sitios_override=None, dry_run=False, keyword_override=None, isolate_dry_run_csv=False):
-    config = load_config(config_path)
+def run_once(
+    config_path,
+    sitios_override=None,
+    dry_run=False,
+    keyword_override=None,
+    isolate_dry_run_csv=False,
+    interactive=False,
+    confirm=False,
+):
+    """
+    Una corrida completa. Devuelve el total de postulaciones (0 si no arrancó).
+
+    interactive: hay alguien en la consola; si un sitio no tiene sesión, se
+      abre su login y se espera (chambaflow/login.py) en vez de saltarlo.
+    confirm: muestra el resumen de la corrida y pregunta antes de abrir nada.
+    """
+    # Se revalida en cada corrida: con scheduler, config.yaml puede editarse
+    # entre ejecuciones. Los avisos ya se mostraron al arrancar `run`.
+    try:
+        config = load_checked_config(config_path, show_warnings=False)
+    except ConfigError as e:
+        print(f"No se ejecuta: {e}")
+        return 0
     keywords = normalize_keywords(config.get('keywords', []))
     sitios = sitios_override if sitios_override is not None else config.get('sitios', [])
 
@@ -167,10 +183,11 @@ def run_once(config_path, sitios_override=None, dry_run=False, keyword_override=
         )
     if unlimited_daily:
         remaining_quota = 10**9
-        print("Cuota diaria: desactivada (sin límite por sesión).")
+        if not confirm:
+            print("Cuota diaria: desactivada (sin límite por sesión).")
     else:
         remaining_quota = max(0, max_dia_cfg - used_today)
-        if count_from_csv:
+        if count_from_csv and not confirm:
             print(
                 f"Cuota diaria (CSV): {used_today}/{max_dia_cfg} hoy · "
                 f"restantes en esta sesión: {remaining_quota}"
@@ -181,6 +198,17 @@ def run_once(config_path, sitios_override=None, dry_run=False, keyword_override=
     today_str = datetime.now().strftime('%Y-%m-%d')
     if state_file:
         run_state = load_run_state(state_file)
+        # Firmas de dedupe más viejas que la ventana más grande configurada
+        # (cualquier sitio) ya no sirven: se podan para que el estado no crezca.
+        keep_days = max(
+            [30] + [
+                int((config.get(k) or {}).get('dedupe_days', 30) or 0)
+                for k in ('occ_filter', 'computrabajo_filter', 'indeed_filter')
+            ]
+        )
+        pruned = prune_seen_applications(run_state, keep_days)
+        if pruned:
+            print(f"Estado: {pruned} firma(s) de postulaciones de hace >{keep_days} días descartada(s).")
     if rotate_keywords and state_file and keywords:
         keyword_offset = int(run_state.get('keyword_offset', 0))
         if reset_rotation_daily and run_state.get('rotation_date') != today_str:
@@ -196,28 +224,87 @@ def run_once(config_path, sitios_override=None, dry_run=False, keyword_override=
     controlled_mode = config.get('controlled_mode', True)
     occ_max_scan_per_keyword = config.get('occ_max_scan_per_keyword', 6)
     occ_modal_cfg = config.get('occ_modal') or {}
+    profile_cfg = config.get('profile') or {}
     if not session_dir:
         session_dir = "session_data_chrome" if str(browser).lower() == "chrome" else "session_data_brave"
+    auto_launch = bool(config.get('auto_launch_browser', True))
+    login_wait_min = float(config.get('login_wait_min', 10))
 
-    print(f"Iniciando bot... Dry run: {dry_run}")
+    if keyword_override:
+        kw_list = [keyword_override]
+    elif keywords and rotate_keywords:
+        kw_list = rotate_keyword_list(keywords, keyword_offset)
+    else:
+        kw_list = list(keywords)
+
+    if confirm:
+        notes = []
+        if dry_run and debugger_address:
+            notes.append("Dry-run: no envía postulaciones, pero sí navega en tu navegador real.")
+        if not os.path.exists(cv_path):
+            notes.append("Sin archivo de CV: solo importa si un sitio pide subir uno nuevo.")
+        if remaining_quota <= 0:
+            notes.append("La cuota de hoy ya está completa: no se va a postular.")
+        profile_mode = str(profile_cfg.get('mode', 'auto')) if profile_cfg.get('enabled') else "solo título"
+        mode_desc = {
+            "auto": "auto (postula si pasa el análisis)",
+            "analizar": "analizar (NO postula, solo registra)",
+            "revisar": "revisar (te pregunta s/N por vacante)",
+        }.get(profile_mode, profile_mode)
+        kw_preview = ", ".join(kw_list[:4]) + (f" … (+{len(kw_list) - 4})" if len(kw_list) > 4 else "")
+        quota_desc = (
+            "sin límite" if unlimited_daily
+            else f"{remaining_quota} restantes · {used_today}/{max_dia_cfg} hoy"
+        )
+        ui.show_run_summary(
+            [
+                ("Sitios", " · ".join(ui.SITIOS_INFO.get(x, (x,))[0] for x in sitios) or "(ninguno)"),
+                ("Búsquedas", f"{len(kw_list)} · {kw_preview}" if kw_list else "(ninguna en config.yaml)"),
+                ("Cuota", quota_desc),
+                ("Análisis", mode_desc),
+                ("Navegador", f"{str(browser).capitalize()} · {debugger_address or 'perfil propio'}"),
+                ("Modo", "DRY-RUN (simulado)" if dry_run else "real"),
+            ],
+            notes,
+        )
+        if not sitios:
+            ui.error("No hay sitios elegidos.")
+            return 0
+        if not ui.confirm_start():
+            ui.info("Cancelado; no se abrió nada.")
+            return 0
+        ui.step(1, "Navegador")
+    else:
+        print(f"Iniciando bot... Dry run: {dry_run}")
 
     screenshots_retention_days = int(config.get('screenshots_retention_days', 30))
     removed = cleanup_old_screenshots(max_age_days=screenshots_retention_days)
     if removed:
         print(f"Limpieza: {removed} captura(s) de más de {screenshots_retention_days} días borrada(s) de screenshots/.")
 
-    if not os.path.exists(cv_path):
+    if not os.path.exists(cv_path) and not confirm:
         print(
-            f"⚠ No se encontró el CV en '{cv_path}' (clave 'cv_path' en config.yaml). "
-            f"El paso de subir CV va a fallar en cada postulación real."
+            f"ℹ No hay archivo en '{cv_path}' (clave 'cv_path'). No pasa nada si ya tienes tu CV "
+            f"cargado en el perfil de cada sitio — cv_path solo se usa como respaldo si un sitio "
+            f"exige subir uno nuevo y no ofrece reusar el que ya está en tu perfil."
         )
 
     if debugger_address and not debugger_is_available(debugger_address):
-        print(f"Error: no se detectó navegador en {debugger_address}.")
-        print("Primero abre Brave/Chrome en modo depuración y luego ejecuta el bot.")
-        return
+        launched = False
+        if auto_launch and can_auto_launch(debugger_address):
+            ui.info(f"No hay navegador en {debugger_address}; abriendo {str(browser).capitalize()} en modo depuración…")
+            launched, msg = launch_debug_browser(
+                browser, debugger_address, session_dir, is_available=debugger_is_available
+            )
+            (ui.ok if launched else ui.error)(msg)
+        if not launched:
+            print(f"Error: no se detectó navegador en {debugger_address}.")
+            print("Primero abre Brave/Chrome en modo depuración y luego ejecuta el bot.")
+            return 0
+    elif confirm and debugger_address:
+        ui.ok(f"Navegador detectado en {debugger_address}.")
 
-    if dry_run and debugger_address:
+    if dry_run and debugger_address and not confirm:
         print(
             f"⚠ [DRY-RUN] No se van a enviar postulaciones reales, pero SÍ se va a usar tu navegador "
             f"real ya abierto en {debugger_address} (va a navegar y buscar ahí). Para probar sin tocar "
@@ -233,6 +320,25 @@ def run_once(config_path, sitios_override=None, dry_run=False, keyword_override=
         debugger_address=debugger_address
     )
 
+    keyword_slots = 0
+
+    def _persist_state():
+        """Escribe run_state (offset de rotación + firmas de dedupe de OCC).
+        Devuelve el nuevo offset si se actualizó la rotación, si no None."""
+        if not state_file:
+            return None
+        new_offset = None
+        if rotate_keywords and keywords and not keyword_override:
+            new_offset = (keyword_offset + keyword_slots) % len(keywords)
+            run_state['keyword_offset'] = new_offset
+            if reset_rotation_daily:
+                run_state['rotation_date'] = today_str
+        try:
+            save_run_state(state_file, run_state)
+        except OSError as e:
+            print(f"⚠ No se pudo guardar el estado en '{state_file}': {e}")
+        return new_offset
+
     try:
         bots = []
         if 'occ' in sitios:
@@ -245,8 +351,10 @@ def run_once(config_path, sitios_override=None, dry_run=False, keyword_override=
                     max_scan_per_keyword=occ_max_scan_per_keyword,
                     filter_config=occ_filter,
                     postulaciones_csv=csv_log,
+                    profile=profile_cfg,
                     modal_config=occ_modal_cfg,
                     state=run_state,
+                    answers_config=config.get('answers') or {},
                 )
             )
         if 'computrabajo' in sitios:
@@ -259,6 +367,8 @@ def run_once(config_path, sitios_override=None, dry_run=False, keyword_override=
                     max_scan_per_keyword=occ_max_scan_per_keyword,
                     filter_config=ct_filter,
                     postulaciones_csv=csv_log,
+                    profile=profile_cfg,
+                    state=run_state,
                 )
             )
         if 'indeed' in sitios:
@@ -271,35 +381,31 @@ def run_once(config_path, sitios_override=None, dry_run=False, keyword_override=
                     max_scan_per_keyword=occ_max_scan_per_keyword,
                     filter_config=indeed_filter,
                     postulaciones_csv=csv_log,
+                    profile=profile_cfg,
+                    state=run_state,
                 )
             )
 
         total_aplicaciones = 0
-        if keyword_override:
-            kw_list = [keyword_override]
-        elif keywords and rotate_keywords:
-            kw_list = rotate_keyword_list(keywords, keyword_offset)
-        else:
-            kw_list = list(keywords)
-        keyword_slots = 0
+        apps_por_sitio = {bot.sitio: 0 for bot in bots}
 
+        # Todas las sesiones primero: si falta alguna se abre su login y se
+        # espera; después el resto de la corrida queda desatendida.
+        if confirm:
+            ui.step(2, "Sesiones")
+        bots = login_phase(bots, interactive=interactive, timeout_s=login_wait_min * 60)
+        if not bots:
+            ui.error("Ningún sitio con sesión iniciada; no hay nada que hacer.")
+            return 0
+
+        if confirm:
+            ui.step(3, "Búsqueda y postulación")
         if keyword_override:
             print(f"Búsqueda forzada por --keyword: {keyword_override}")
         elif rotate_keywords and keywords:
             print(f"Búsquedas en orden (rotación offset={keyword_offset}): {', '.join(kw_list)}")
 
         for bot in bots:
-            logged_in = bot.is_logged_in()
-            if logged_in is False:
-                print(
-                    f"[{bot.sitio}] No hay sesión iniciada en {bot.sitio}. "
-                    f"Abre esa pestaña, inicia sesión manualmente y vuelve a correr el bot. "
-                    f"Saltando {bot.sitio}."
-                )
-                continue
-            if logged_in is None:
-                print(f"[{bot.sitio}] No se pudo confirmar si hay sesión iniciada; continuando de todas formas.")
-
             for keyword in kw_list:
                 if remaining_quota <= 0 or total_aplicaciones >= remaining_quota:
                     if remaining_quota <= 0:
@@ -310,6 +416,11 @@ def run_once(config_path, sitios_override=None, dry_run=False, keyword_override=
                     keyword, cv_path, remaining_quota - total_aplicaciones
                 )
                 total_aplicaciones += apps
+                apps_por_sitio[bot.sitio] = apps_por_sitio.get(bot.sitio, 0) + apps
+                # Guardado incremental: si la corrida muere en la siguiente
+                # keyword, ya quedan persistidas las firmas de dedupe de OCC
+                # y el avance de rotación hasta aquí.
+                _persist_state()
 
                 if dry_run and apps > 0:
                     for i in range(apps):
@@ -324,19 +435,26 @@ def run_once(config_path, sitios_override=None, dry_run=False, keyword_override=
             if remaining_quota <= 0 or total_aplicaciones >= remaining_quota:
                 break
 
-        if state_file:
-            if rotate_keywords and keywords and not keyword_override:
-                new_offset = (keyword_offset + keyword_slots) % len(keywords)
-                run_state['keyword_offset'] = new_offset
-                if reset_rotation_daily:
-                    run_state['rotation_date'] = today_str
-                if keyword_slots > 0:
-                    print(f"Rotación guardada: próximo inicio en offset {new_offset}.")
-            save_run_state(state_file, run_state)
+        if confirm:
+            etiqueta = "simuladas" if dry_run else "enviadas"
+            ui.final_summary(
+                [(f"Postulaciones {etiqueta}", str(total_aplicaciones))]
+                + [(sitio, str(n)) for sitio, n in apps_por_sitio.items()]
+                + [("Registro", csv_log)]
+            )
+        return total_aplicaciones
 
     finally:
-        driver.quit()
-        print("Driver cerrado.")
+        # En finally (no solo al terminar bien): un error o Ctrl+C a la mitad
+        # ya no pierde las firmas de dedupe de OCC ni el offset de rotación.
+        new_offset = _persist_state()
+        if new_offset is not None and keyword_slots > 0:
+            print(f"Rotación guardada: próximo inicio en offset {new_offset}.")
+        release_driver(driver, attached=bool(debugger_address))
+        if debugger_address:
+            print(f"Driver liberado; tu navegador en {debugger_address} sigue abierto.")
+        else:
+            print("Driver cerrado.")
 
 
 def print_welcome_banner():
@@ -434,7 +552,12 @@ def run(
     """Ejecuta el bot: busca y postula en los sitios configurados."""
     config_path = os.path.abspath(config)
     ensure_config_exists(config_path)
-    cfg = load_config(config_path)
+    enter_project_dir(config_path)
+    try:
+        cfg = load_checked_config(config_path)
+    except ConfigError as e:
+        print(f"Corrige config.yaml y vuelve a intentar. {e}")
+        raise typer.Exit(code=1)
 
     # dry-run aísla postulaciones.csv a un archivo aparte solo cuando se usa el
     # --config por default: si el usuario ya apuntó a otro config explícito,
@@ -444,24 +567,34 @@ def run(
     print_welcome_banner()
     print_browser_status(cfg)
 
+    interactive = is_interactive()
     sitios_override = None
     if sitio:
         sitios_override = [s.value for s in sitio]
-    else:
-        elegidos = choose_sitios_interactive()
+    elif interactive:
+        elegidos = ui.choose_sitios(SITIOS_DISPONIBLES, cfg.get('sitios') or [])
         if elegidos is not None:
             sitios_override = elegidos
-            print(f"  → Ejecutando: {', '.join(sitios_override)}")
-        print()
+
+    # Después del menú: questionary dibuja directo en la terminal y no hace
+    # falta guardar esas pantallas en el log.
+    log_path = setup_logging(cfg.get('log_dir', 'logs'))
+    if log_path:
+        print(f"Log de esta corrida: {log_path}")
 
     scheduler_cfg = cfg.get('scheduler') or {}
     scheduler_enabled = bool(scheduler_cfg.get('enabled', False))
 
     if not scheduler_enabled:
-        run_once(
-            config_path, sitios_override, dry_run=dry_run, keyword_override=keyword,
-            isolate_dry_run_csv=isolate_dry_run_csv,
-        )
+        try:
+            run_once(
+                config_path, sitios_override, dry_run=dry_run, keyword_override=keyword,
+                isolate_dry_run_csv=isolate_dry_run_csv,
+                interactive=interactive, confirm=interactive,
+            )
+        except Exception:
+            log_exception("Corrida terminada por error inesperado")
+            raise
         return
 
     start_hour = int(scheduler_cfg.get('start_hour', 7))
@@ -481,12 +614,16 @@ def run(
                 print(f"[{now.strftime('%Y-%m-%d %H:%M:%S')}] Ejecución #{run_number}")
                 print(f"{'='*60}")
                 try:
+                    # Resumen + confirmación solo en la primera ejecución; la
+                    # espera de login sí aplica siempre que haya consola.
                     run_once(
                         config_path, sitios_override, dry_run=dry_run, keyword_override=keyword,
                         isolate_dry_run_csv=isolate_dry_run_csv,
+                        interactive=interactive, confirm=interactive and run_number == 1,
                     )
                 except Exception as e:
                     print(f"Error en ejecución #{run_number}: {e}")
+                    log_exception(f"Traceback de la ejecución #{run_number}")
 
                 next_run = datetime.now() + timedelta(minutes=pause_min)
                 print(f"\nPausa {pause_min} min. Próxima ejecución: {next_run.strftime('%H:%M:%S')}")
@@ -512,7 +649,12 @@ def status(
     """Muestra la cuota de postulaciones de hoy y la última registrada en el CSV."""
     config_path = os.path.abspath(config)
     ensure_config_exists(config_path)
-    cfg = load_config(config_path)
+    enter_project_dir(config_path)
+    try:
+        cfg = load_checked_config(config_path)
+    except ConfigError as e:
+        print(f"Corrige config.yaml y vuelve a intentar. {e}")
+        raise typer.Exit(code=1)
 
     daily_cfg = cfg.get('daily_quota') or {}
     csv_log = cfg.get('postulaciones_csv') or daily_cfg.get('csv_path', 'postulaciones.csv')
@@ -539,6 +681,65 @@ def status(
         )
 
 
+@app.command()
+def diagnose(
+    config: str = typer.Option("config.yaml", "--config", help="Ruta al archivo de configuración."),
+    sitio: Optional[List[Sitio]] = typer.Option(
+        None, "--sitio", help="Sitio a revisar (repetible). Si se omite: la lista 'sitios' de config.yaml."
+    ),
+    keyword: Optional[str] = typer.Option(
+        None, "--keyword", help="Búsqueda a usar. Default: la primera keyword de config.yaml."
+    ),
+    guardar_html: bool = typer.Option(
+        False, "--guardar-html", help="Guarda el HTML del listado y del detalle en diagnostico/ (para fixtures)."
+    ),
+):
+    """Verifica los selectores de cada sitio contra tu sesión real, sin postular."""
+    from chambaflow.diagnose import diagnose_bot, print_report
+
+    config_path = os.path.abspath(config)
+    ensure_config_exists(config_path)
+    enter_project_dir(config_path)
+    try:
+        cfg = load_checked_config(config_path)
+    except ConfigError as e:
+        print(f"Corrige config.yaml y vuelve a intentar. {e}")
+        raise typer.Exit(code=1)
+
+    sitios = [s.value for s in sitio] if sitio else list(cfg.get('sitios') or SITIOS_DISPONIBLES)
+    keywords = normalize_keywords(cfg.get('keywords', []))
+    kw = keyword or (keywords[0] if keywords else "desarrollador")
+    debugger_address = cfg.get('debugger_address', '')
+    if debugger_address and not debugger_is_available(debugger_address):
+        print(f"Error: no se detectó navegador en {debugger_address}. Ábrelo en modo depuración primero.")
+        raise typer.Exit(code=1)
+
+    print(f"Diagnóstico de selectores (solo lectura, no postula) · búsqueda: '{kw}'")
+    session_dir = cfg.get('session_dir') or (
+        "session_data_chrome" if str(cfg.get('browser', 'chrome')).lower() == "chrome" else "session_data_brave"
+    )
+    driver = setup_driver(
+        headless=False,
+        session_dir=session_dir,
+        browser=cfg.get('browser', 'chrome'),
+        debugger_address=debugger_address,
+    )
+    classes = {"occ": BotOCC, "computrabajo": BotComputrabajo, "indeed": BotIndeed}
+    all_ok = True
+    try:
+        for name in sitios:
+            bot = classes[name](driver, dry_run=True)
+            report = diagnose_bot(bot, kw, guardar_html=guardar_html)
+            print_report(report)
+            all_ok = all_ok and report.ok
+    finally:
+        release_driver(driver, attached=bool(debugger_address))
+    if guardar_html:
+        print("\nRevisa los HTML guardados antes de subirlos a git: pueden incluir datos de tu cuenta.")
+    if not all_ok:
+        raise typer.Exit(code=1)
+
+
 @config_app.command("show")
 def config_show(
     config: str = typer.Option("config.yaml", "--config", help="Ruta al archivo de configuración."),
@@ -554,6 +755,21 @@ def config_show(
         Console().print(Syntax(content, "yaml", theme="ansi_dark", line_numbers=False))
     except ImportError:
         print(content)
+
+
+@config_app.command("check")
+def config_check(
+    config: str = typer.Option("config.yaml", "--config", help="Ruta al archivo de configuración."),
+):
+    """Valida config.yaml sin correr el bot: tipos, claves desconocidas, combinaciones imposibles."""
+    config_path = os.path.abspath(config)
+    ensure_config_exists(config_path)
+    try:
+        load_checked_config(config_path)
+    except ConfigError as e:
+        print(e)
+        raise typer.Exit(code=1)
+    print(f"✓ '{config_path}' sin errores.")
 
 
 @config_app.command("edit")

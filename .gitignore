@@ -17,13 +17,17 @@ session_data_chrome/
 
 # Datos locales y sensibles
 config.yaml
+config.yaml.bak*
 tu_cv.pdf
 postulaciones.csv
 postulaciones.csv.bak
 postulaciones_dryrun.csv
+analisis.csv
 chambaflow_state.yaml
 
 # Evidencia temporal
+logs/
+diagnostico/
 screenshots/*
 !screenshots/README.txt
 
@@ -33,3 +37,5 @@ env/
 
 # Notas personales (no van al repo)
 NOTAS_PERSONALES.md
+respuestas_kq.csv
+preguntas_pendientes.csv

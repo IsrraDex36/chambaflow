@@ -3,6 +3,12 @@
 sitios: ["occ"]
 browser: "chrome"
 debugger_address: ""  # ej. "127.0.0.1:9222" si usas navegador ya abierto
+# Si debugger_address es local y no hay navegador escuchando, el bot lo abre
+# solo en modo depuración (perfil en session_dir). false = abortar como antes.
+auto_launch_browser: true
+# Minutos que el bot espera a que inicies sesión en cada sitio que no la
+# tenga (solo con consola interactiva; en segundo plano el sitio se salta).
+login_wait_min: 10
 cv_path: "tu_cv.pdf"
 max_postulaciones_dia: 10
 occ_max_scan_per_keyword: 6
@@ -11,6 +17,11 @@ controlled_mode: true
 # Borra capturas .png de screenshots/ más viejas que N días al iniciar
 # (no toca los .log de fallos). 0 o negativo desactiva la limpieza.
 screenshots_retention_days: 30
+
+# Copia de todo lo que sale en consola, con fecha/hora, en logs/chambaflow.log
+# (rota a 2 MB, guarda 5 archivos). Incluye tracebacks de errores inesperados.
+# "" desactiva el log a archivo.
+log_dir: logs
 
 # --- Cuota diaria entre ejecuciones ---
 # Si count_from_csv: true, se cuentan las filas de hoy en el CSV (Status sin "Simulado"/"dry")
@@ -71,3 +82,21 @@ occ_modal:
 #     nombre: "Tu Nombre"
 #     apellido: "Tu Apellido"
 #     telefono: "5512345678"
+
+# Análisis de la descripción completa antes de postular (chambaflow/analyzer.py).
+# Cada vacante analizada queda en analisis.csv con decisión y razones.
+profile:
+  enabled: true
+  # analizar = nunca postula, solo registra (para calibrar) | revisar = pregunta s/N | auto
+  mode: analizar
+  min_score: 2             # cuántas de tus skills deben aparecer en la descripción
+  skills: ["react", "javascript|js", "typescript", "node|node.js|nodejs", "sql"]  # "|" = sinónimos
+  dealbreakers: ["java", "cobol"]   # cada uno encontrado resta 2 al score
+  years_experience: 2
+  years_tolerance: 1       # acepta vacantes que piden hasta 2+1 años
+  english_level: intermedio  # basico | intermedio | avanzado
+  modalities: ["remoto", "hibrido", "presencial"]
+  locations: []            # ej. ["puebla"]; solo aplica si la vacante no es remota
+  min_salary: 0            # mensual MXN, 0 = no filtrar
+  require_description: false
+  log_csv: analisis.csv

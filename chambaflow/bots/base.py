@@ -3,6 +3,8 @@ Piezas compartidas entre bots de sitios de empleo.
 
 - BotBase: atributos de __init__ y filtro de relevancia comunes a los tres
   bots (OCC, Computrabajo, Indeed).
+- PagedSearchMixin: bucle de búsqueda paginada + espera de cards, común a
+  Computrabajo e Indeed (los hooks cubren lo que difiere por sitio).
 - WizardApplyMixin: helpers del flujo de postulación multi-paso ("wizard")
   que Computrabajo e Indeed comparten casi línea por línea (formulario
   in-page tras "Postularme" / "Apply"). OCC no lo usa: su flujo es un modal
@@ -12,13 +14,32 @@ from __future__ import annotations
 
 import os
 import re
+import unicodedata
 from datetime import datetime
 from typing import Any, Optional
 
+from selenium.common.exceptions import TimeoutException
 from selenium.webdriver.common.by import By
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import WebDriverWait
 
 from chambaflow.driver import get_random_delay, take_screenshot
+from chambaflow.analyzer import JobAnalyzer, log_analysis
 from chambaflow.filters import RelevanceFilter
+
+
+def _strip_accents(s: str) -> str:
+    return "".join(
+        c for c in unicodedata.normalize("NFD", s) if unicodedata.category(c) != "Mn"
+    )
+
+
+def normalize_signature(title: str, company: str) -> str:
+    """Firma título+empresa sin acentos/mayúsculas/espacios dobles, igual en los tres sitios."""
+    def norm(s):
+        s = _strip_accents((s or "").lower().strip())
+        return re.sub(r"\s+", " ", s)
+    return f"{norm(title)}|{norm(company)}"
 
 
 class BotBase:
@@ -31,6 +52,14 @@ class BotBase:
     LOGIN_CHECK_URL: str = ""
     LOGGED_OUT_SIGNALS: list[str] = []
     LOGGED_IN_SIGNALS: list[str] = []
+    # Para llevar al usuario a iniciar sesión (chambaflow/login.py): si hay
+    # LOGIN_URL se abre directo; si no, se abre LOGIN_CHECK_URL y se hace
+    # clic en el primer link/botón visible con alguno de LOGIN_LINK_TEXTS.
+    # Buscar el link por texto sobrevive a cambios de URL del portal.
+    LOGIN_URL: str = ""
+    LOGIN_LINK_TEXTS: list[str] = [
+        "iniciar sesión", "inicia sesión", "ingresar", "ingresa", "acceder", "sign in",
+    ]
 
     def __init__(
         self,
@@ -40,6 +69,8 @@ class BotBase:
         max_scan_per_keyword: int = 6,
         filter_config: Optional[dict[str, Any]] = None,
         postulaciones_csv: Optional[str] = None,
+        profile: Optional[dict[str, Any]] = None,
+        state: Optional[dict] = None,
     ):
         self.driver = driver
         self.dry_run = dry_run
@@ -48,9 +79,93 @@ class BotBase:
         self.search_url = ""
         self.postulaciones_csv = (postulaciones_csv or "").strip() or None
         self.relevance = RelevanceFilter(filter_config)
+        # Análisis de la descripción completa contra el perfil (chambaflow/analyzer.py).
+        self.analyzer = JobAnalyzer(profile)
+
+        # Estado persistente entre ejecuciones (chambaflow_state.yaml). El
+        # mismo dict lo comparten los tres bots de una corrida, así que
+        # `seen_applications` deduplica también ENTRE sitios: si ya se
+        # postuló a "Dev React — Acme" en OCC, se salta en Indeed.
+        self.state = state if state is not None else {}
+        self.seen_applications = self.state.setdefault("seen_applications", {})
+        # No volver a postular a la misma vacante (título+empresa) si ya se hizo
+        # dentro de esta ventana de días, aunque el sitio la liste con un id
+        # nuevo (las agencias re-publican el mismo puesto cada pocos días).
+        fc = filter_config or {}
+        self.dedupe_days = max(0, int(fc.get("dedupe_days", 30)))
 
     def _is_relevant(self, title, keyword_low):
         return self.relevance.is_relevant(title, keyword_low)
+
+    # ─────────────────────────────────────────────
+    # DEDUPE (persistido entre ejecuciones y compartido entre sitios)
+    # ─────────────────────────────────────────────
+
+    def _is_duplicate_recent(self, title, company) -> bool:
+        if self.dedupe_days <= 0:
+            return False
+        last = self.seen_applications.get(normalize_signature(title, company))
+        if not last:
+            return False
+        try:
+            last_date = datetime.strptime(str(last), "%Y-%m-%d")
+        except ValueError:
+            return False
+        return (datetime.now() - last_date).days < self.dedupe_days
+
+    def _mark_applied_signature(self, title, company):
+        sig = normalize_signature(title, company)
+        self.seen_applications[sig] = datetime.now().strftime("%Y-%m-%d")
+
+    def _skip_if_duplicate(self, title, company) -> bool:
+        """Imprime el motivo y devuelve True si la vacante debe saltarse por dedupe."""
+        if not self._is_duplicate_recent(title, company):
+            return False
+        print(
+            f"[{self.sitio}] Saltada (ya se postuló a vacante igual en algún sitio "
+            f"hace <{self.dedupe_days}d): {title} — {company}"
+        )
+        return True
+
+    def _get_detail_text(self) -> str:
+        """Texto del panel de detalle de la vacante abierta. Cada bot lo sobreescribe."""
+        return ""
+
+    def _review_job(self, title, company="", keyword="", location="") -> bool:
+        """
+        Lee la descripción de la vacante abierta y decide si se postula.
+        Registra cada decisión en profile.log_csv (analisis.csv) para auditar.
+        Modos (profile.mode): auto | revisar (pregunta s/N) | analizar (nunca postula).
+        """
+        if not self.analyzer.enabled:
+            return True
+        try:
+            description = self._get_detail_text() or ""
+        except Exception as e:
+            print(f"[{self.sitio}] No se pudo leer la descripción: {e}")
+            description = ""
+
+        analysis = self.analyzer.analyze(title, description, location)
+        print(f"[{self.sitio}]   Análisis: {analysis.summary()}")
+        print(f"[{self.sitio}]   Razones: {'; '.join(analysis.reasons)}")
+
+        if not analysis.accept:
+            decision, go = "Descartada", False
+        elif self.analyzer.mode == "analizar":
+            decision, go = "Apta (solo análisis)", False
+        elif self.analyzer.mode == "revisar":
+            try:
+                ans = input(f"[{self.sitio}]   ¿Postular a '{title}' — {company}? [s/N]: ")
+            except EOFError:
+                ans = ""
+            go = ans.strip().lower() in ("s", "si", "sí", "y", "yes")
+            decision = "Aprobada manual" if go else "Rechazada manual"
+        else:
+            decision, go = "Apta", True
+
+        if not self.dry_run:
+            log_analysis(self.analyzer.log_csv, self.sitio, keyword, title, company, decision, analysis)
+        return go
 
     def is_logged_in(self) -> Optional[bool]:
         """
@@ -63,24 +178,245 @@ class BotBase:
         try:
             self.driver.get(self.LOGIN_CHECK_URL)
             get_random_delay(1.5, 2.5)
-            page_text = (
-                self.driver.execute_script(
-                    "return document.body ? document.body.innerText.toLowerCase() : '';"
-                )
-                or ""
-            )
+            page_text = self._current_page_text()
         except Exception as e:
             print(f"[{self.sitio}] No se pudo verificar sesión: {e}")
             return None
+        return self._classify_login_text(page_text)
 
+    def _current_page_text(self) -> str:
+        return (
+            self.driver.execute_script(
+                "return document.body ? document.body.innerText.toLowerCase() : '';"
+            )
+            or ""
+        )
+
+    def _classify_login_text(self, page_text: str) -> Optional[bool]:
         has_in = any(s in page_text for s in self.LOGGED_IN_SIGNALS)
         has_out = any(s in page_text for s in self.LOGGED_OUT_SIGNALS)
-
         if has_in and not has_out:
             return True
         if has_out and not has_in:
             return False
         return None
+
+    def current_page_login_state(self) -> Optional[bool]:
+        """
+        Como is_logged_in() pero SIN navegar: lee la página que el usuario
+        tiene abierta. Se usa para detectar el login mientras el usuario
+        escribe su contraseña (navegar ahí le borraría el formulario).
+        """
+        try:
+            return self._classify_login_text(self._current_page_text())
+        except Exception:
+            return None
+
+    def open_login_page(self) -> bool:
+        """Lleva el navegador a la pantalla de inicio de sesión del sitio. True si lo logró."""
+        try:
+            if self.LOGIN_URL:
+                self.driver.get(self.LOGIN_URL)
+                return True
+            if not self.LOGIN_CHECK_URL:
+                return False
+            self.driver.get(self.LOGIN_CHECK_URL)
+            get_random_delay(1.5, 2.5)
+            before = list(self.driver.window_handles)
+            clicked = self.driver.execute_script(
+                """
+                const texts = arguments[0];
+                const els = document.querySelectorAll('a, button, [role=button]');
+                for (const el of els) {
+                    const t = (el.innerText || el.textContent || '').trim().toLowerCase();
+                    if (!t || t.length > 40) continue;
+                    const r = el.getBoundingClientRect();
+                    if (r.width === 0 || r.height === 0) continue;
+                    if (texts.some(x => t.includes(x))) { el.click(); return true; }
+                }
+                return false;
+                """,
+                self.LOGIN_LINK_TEXTS,
+            )
+            if clicked:
+                get_random_delay(1.0, 2.0)
+                after = list(self.driver.window_handles)
+                new_tabs = [h for h in after if h not in before]
+                if new_tabs:  # el link abrió pestaña nueva (target=_blank)
+                    self.driver.switch_to.window(new_tabs[-1])
+            return bool(clicked)
+        except Exception as e:
+            print(f"[{self.sitio}] No se pudo abrir la página de inicio de sesión: {e}")
+            return False
+
+
+class PagedSearchMixin:
+    """
+    Bucle de búsqueda paginada que Computrabajo e Indeed compartían copiado
+    casi línea por línea: abre la búsqueda, recorre cards nuevas por página,
+    filtra (relevancia, dedupe, review de descripción) y postula.
+
+    Lo que difiere por sitio entra por hooks; el orden de los pasos es el
+    mismo que tenían ambos bots antes de unificar:
+      _skip_before_click -> relevancia -> dedupe -> _click_card
+      -> _skip_after_click -> _review_job -> _apply_item
+
+    Requiere en la subclase: ITEM_ID_KEY, WAIT_CARD_SEL, _build_search_url,
+    _collect_job_items, _click_card, _get_next_page_url, _apply_item.
+    """
+
+    ITEM_ID_KEY: str = ""     # clave del id de vacante en cada item ("oi", "jk")
+    WAIT_CARD_SEL: str = ""   # selector cuya presencia indica que cargó el listado
+
+    # ── hooks (defaults = sin efecto) ──
+
+    def _build_search_url(self, keyword: str) -> str:
+        raise NotImplementedError
+
+    def _on_page_loaded(self):
+        """Tras cargar una página de resultados (Indeed guarda la ventana principal)."""
+
+    def _page_summary_extra(self, new_items) -> str:
+        """Texto extra para la línea 'Pág N: X cards (Y nuevas...)'."""
+        return ""
+
+    def _skip_before_click(self, item, title) -> bool:
+        """True si la card se descarta sin abrirla (ej. Indeed sin IndeedApply)."""
+        return False
+
+    def _skip_after_click(self, title) -> bool:
+        """True si, ya abierto el panel, la vacante se descarta (ej. apply externo)."""
+        return False
+
+    def _apply_item(self, cv_path, item_id, title, company, keyword) -> bool:
+        raise NotImplementedError
+
+    # ── espera de cards ──
+
+    def _count_cards(self):
+        try:
+            return len(self.driver.find_elements(By.CSS_SELECTOR, self.WAIT_CARD_SEL))
+        except Exception:
+            return 0
+
+    def _wait_for_cards(self, timeout=15):
+        try:
+            WebDriverWait(self.driver, timeout).until(
+                EC.presence_of_element_located((By.CSS_SELECTOR, self.WAIT_CARD_SEL))
+            )
+            get_random_delay(0.8, 1.5)
+            return True
+        except TimeoutException:
+            src = (self.driver.page_source or "").lower()
+            if "captcha" in src or "robot" in src:
+                print(f"[{self.sitio}] ⚠️  CAPTCHA detectado. Esperando 30s...")
+                get_random_delay(28, 35)
+                return self._count_cards() > 0
+            return False
+
+    # ── entry point ──
+
+    def search_and_apply(self, keyword, cv_path, max_apps):
+        """
+        Punto de entrada principal. Recorre páginas de resultados,
+        filtra vacantes relevantes y aplica a cada una.
+        """
+        apps_done = 0
+        keyword_low = (keyword or "").lower()
+        self.search_url = self._build_search_url(keyword)
+
+        try:
+            print(f"[{self.sitio}] Buscando: {keyword}")
+            self.driver.get(self.search_url)
+            get_random_delay(2.5, 4.0)
+            self._on_page_loaded()
+
+            if self.dry_run:
+                print(f"[{self.sitio}] [DRY-RUN] Simulando búsqueda...")
+                return min(2, max_apps)
+
+            max_scan = (
+                self.max_scan_per_keyword
+                if self.controlled_mode
+                else max(30, max_apps * 8)
+            )
+            seen_ids: set[str] = set()
+            page_num = 1
+
+            while apps_done < max_apps:
+                if not self._wait_for_cards():
+                    print(f"[{self.sitio}] No se cargaron cards en pág {page_num}.")
+                    break
+
+                job_items = self._collect_job_items(limit=max_scan)
+                new_items = [j for j in job_items if j[self.ITEM_ID_KEY] not in seen_ids]
+                print(
+                    f"[{self.sitio}] Pág {page_num}: "
+                    f"{len(job_items)} cards ({len(new_items)} nuevas"
+                    f"{self._page_summary_extra(new_items)})"
+                )
+
+                if not new_items:
+                    print(f"[{self.sitio}] Sin nuevas vacantes en pág {page_num}.")
+                    break
+
+                for idx, item in enumerate(new_items):
+                    if apps_done >= max_apps:
+                        break
+
+                    item_id = item[self.ITEM_ID_KEY]
+                    title   = item.get("title") or "Sin título"
+                    company = item.get("company") or ""
+                    seen_ids.add(item_id)
+
+                    if self._skip_before_click(item, title):
+                        continue
+
+                    if not self._is_relevant(title, keyword_low):
+                        print(f"[{self.sitio}] Saltada (no relevante): {title}")
+                        continue
+
+                    if self._skip_if_duplicate(title, company):
+                        continue
+
+                    print(
+                        f"[{self.sitio}] [{idx+1}/{len(new_items)}] "
+                        f"{title} — {company}"
+                    )
+
+                    if not self._click_card(item_id, title):
+                        print(f"[{self.sitio}] No se pudo abrir card: {title}")
+                        continue
+
+                    if self._skip_after_click(title):
+                        continue
+
+                    if not self._review_job(title, company, keyword, item.get("location") or ""):
+                        continue
+
+                    if self._apply_item(cv_path, item_id, title, company, keyword):
+                        apps_done += 1
+
+                if apps_done >= max_apps:
+                    break
+
+                # Ir a la siguiente página
+                next_url = self._get_next_page_url()
+                if not next_url:
+                    print(f"[{self.sitio}] Sin página siguiente, fin.")
+                    break
+
+                page_num += 1
+                self.driver.get(next_url)
+                get_random_delay(2.0, 3.5)
+                self._on_page_loaded()
+
+        except Exception as e:
+            take_screenshot(self.driver, f"{self.sitio.lower()}_main_error")
+            print(f"[{self.sitio}] Error principal: {e}")
+
+        print(f"[{self.sitio}] Postulaciones '{keyword}': {apps_done}")
+        return apps_done
 
 
 class WizardApplyMixin:

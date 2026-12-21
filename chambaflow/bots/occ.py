@@ -1,9 +1,10 @@
 from chambaflow.driver import get_random_delay, take_screenshot, log_postulacion
-from chambaflow.bots.base import BotBase
+from chambaflow.bots.base import BotBase, _strip_accents
+from chambaflow.answers import QuestionAnswerer, log_answer
 from typing import Optional
 import re
+import time
 import os
-import unicodedata
 from datetime import datetime
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.action_chains import ActionChains
@@ -40,19 +41,6 @@ from selenium.common.exceptions import (
 # ─────────────────────────────────────────────────────────────
 
 CARD_SEL = "[data-offers-grid-offer-item-container]"
-
-
-def _strip_accents(s: str) -> str:
-    return "".join(
-        c for c in unicodedata.normalize("NFD", s) if unicodedata.category(c) != "Mn"
-    )
-
-
-def _normalize_signature(title: str, company: str) -> str:
-    def norm(s):
-        s = _strip_accents((s or "").lower().strip())
-        return re.sub(r"\s+", " ", s)
-    return f"{norm(title)}|{norm(company)}"
 
 
 def spanish_relative_days_ago(text: str) -> Optional[int]:
@@ -112,6 +100,8 @@ class BotOCC(BotBase):
         postulaciones_csv: Optional[str] = None,
         modal_config: Optional[dict] = None,
         state: Optional[dict] = None,
+        profile: Optional[dict] = None,
+        answers_config: Optional[dict] = None,
     ):
         super().__init__(
             driver,
@@ -120,13 +110,13 @@ class BotOCC(BotBase):
             max_scan_per_keyword=max_scan_per_keyword,
             filter_config=filter_config,
             postulaciones_csv=postulaciones_csv,
+            profile=profile,
+            state=state,
         )
 
-        # Estado persistente entre ejecuciones (chambaflow_state.yaml):
-        # dedupe de postulaciones por título+empresa y bloqueo de vacantes
-        # cuyo modal de conocimientos ya falló demasiadas veces.
-        self.state = state if state is not None else {}
-        self.seen_applications = self.state.setdefault("seen_applications", {})
+        # Estado persistente entre ejecuciones (chambaflow_state.yaml): el
+        # dedupe por título+empresa vive en BotBase; aquí solo el bloqueo de
+        # vacantes cuyo modal de conocimientos ya falló demasiadas veces.
         self.failed_jobs = self.state.setdefault("failed_jobs", {})
 
         # Filtros propios de OCC (antigüedad de la publicación, dedupe), no
@@ -142,10 +132,9 @@ class BotOCC(BotBase):
         self.reject_unknown_posting_age = bool(fc.get("reject_unknown_posting_age", False))
         # Cuando ordenamos por fecha: solo procesar esta cantidad de páginas (1 = solo primera, ofertas más recientes)
         self.max_pages_when_sorted_by_date = max(1, int(fc.get("max_pages_when_sorted_by_date", 1)))
-        # No volver a postular a la misma vacante (título+empresa) si ya se hizo
-        # dentro de esta ventana de días, aunque OCC la liste con un job_id nuevo
-        # (las agencias re-publican el mismo puesto cada pocos días).
-        self.dedupe_days = max(0, int(fc.get("dedupe_days", 30)))
+
+        # Respuestas a preguntas filtro (modal conversacional). Ver chambaflow/answers.py.
+        self.answerer = QuestionAnswerer(answers_config)
 
         om = modal_config or {}
         self.modal_max_attempts = max(1, int(om.get("max_attempts", 4)))
@@ -273,6 +262,12 @@ class BotOCC(BotBase):
                             print(f"[{self.sitio}] Saltada (panel): {panel_title}")
                             continue
 
+                        # Leer descripción completa y decidir contra el perfil
+                        if not self._review_job(
+                            panel_title or title, company, keyword, meta.get("location") or ""
+                        ):
+                            continue
+
                         if self.apply_to_job(
                             cv_path, job_id=job_id, title=title, company=company, keyword=keyword
                         ):
@@ -356,7 +351,7 @@ class BotOCC(BotBase):
     def _count_cards(self):
         try:
             return len(self.driver.find_elements(By.CSS_SELECTOR, CARD_SEL))
-        except:
+        except Exception:
             return 0
 
     # ─────────────────────────────────────────────
@@ -465,10 +460,11 @@ class BotOCC(BotBase):
                 const h2 = card.querySelector('h2');
                 const title = h2 ? h2.innerText.trim() : '';
 
-                const companyEl = card.querySelector('.line-clamp-title a');
+                // Selectores nuevos (.vacancy-card__*, DOM 2026-12) con fallback a los viejos
+                const companyEl = card.querySelector('.vacancy-card__company-text, .line-clamp-title a');
                 const company = companyEl ? companyEl.innerText.trim() : '';
 
-                const locEl = card.querySelector('.no-alter-loc-text p');
+                const locEl = card.querySelector('.vacancy-card__location span, .no-alter-loc-text p');
                 const location = locEl ? locEl.innerText.trim() : '';
 
                 // [data-recent-apply] sin clase 'hidden' = ya postulado
@@ -512,6 +508,26 @@ class BotOCC(BotBase):
     # ─────────────────────────────────────────────
     # CLICK EN CARD — NÚCLEO DEL FIX
     # ─────────────────────────────────────────────
+
+    def _get_detail_text(self) -> str:
+        """
+        Texto completo del panel derecho (descripción, requisitos, sueldo).
+        Desktop: #job-detail-container > .box_detail visible (DOM verificado 2026-12).
+        Ojo: el primer [apply-btn] del DOM es el del panel móvil (#jobcard-detail),
+        por eso no se sube desde ese botón.
+        """
+        text = self.driver.execute_script("""
+            const c = document.querySelector('#job-detail-container');
+            if (c) {
+                const box = [...c.querySelectorAll('.box_detail')].find(
+                    e => !e.classList.contains('hidden') && (e.innerText || '').length > 200
+                );
+                return ((box || c).innerText || '').slice(0, 20000);
+            }
+            const m = document.querySelector('#jobcard-detail');
+            return m ? (m.innerText || '').slice(0, 20000) : '';
+        """)
+        return text or ""
 
     def _click_card(self, job_id, expected_title=""):
         """
@@ -621,7 +637,7 @@ class BotOCC(BotBase):
         try:
             btn = self.driver.find_element(By.CSS_SELECTOR, "[apply-btn]")
             return btn.is_displayed()
-        except:
+        except Exception:
             pass
         try:
             btns = self.driver.find_elements(
@@ -629,7 +645,7 @@ class BotOCC(BotBase):
                 "//*[self::button or self::a][contains(normalize-space(.), 'Postularme')]"
             )
             return any(b.is_displayed() for b in btns)
-        except:
+        except Exception:
             return False
 
     def _get_panel_title(self):
@@ -660,7 +676,7 @@ class BotOCC(BotBase):
     def _on_search_page(self):
         try:
             return len(self.driver.find_elements(By.CSS_SELECTOR, CARD_SEL)) > 0
-        except:
+        except Exception:
             return False
 
     def _safe_get(self, url, retries=2):
@@ -682,25 +698,10 @@ class BotOCC(BotBase):
             self._scroll_to_load(target=10)
 
     # ─────────────────────────────────────────────
-    # DEDUPE Y BLOQUEO DE VACANTES PROBLEMÁTICAS
-    # (persistido entre ejecuciones via chambaflow_state.yaml)
+    # BLOQUEO DE VACANTES PROBLEMÁTICAS
+    # (persistido entre ejecuciones via chambaflow_state.yaml; el dedupe
+    # por título+empresa está en BotBase)
     # ─────────────────────────────────────────────
-
-    def _is_duplicate_recent(self, title, company) -> bool:
-        if self.dedupe_days <= 0:
-            return False
-        last = self.seen_applications.get(_normalize_signature(title, company))
-        if not last:
-            return False
-        try:
-            last_date = datetime.strptime(last, "%Y-%m-%d")
-        except ValueError:
-            return False
-        return (datetime.now() - last_date).days < self.dedupe_days
-
-    def _mark_applied_signature(self, title, company):
-        sig = _normalize_signature(title, company)
-        self.seen_applications[sig] = datetime.now().strftime("%Y-%m-%d")
 
     def _job_blocked_by_past_failures(self, job_id) -> bool:
         if not job_id:
@@ -747,6 +748,11 @@ class BotOCC(BotBase):
         self.driver.execute_script("arguments[0].click();", apply_btn)
         get_random_delay(0.8, 1.5)
 
+        # Preguntas filtro del reclutador (modal conversacional). None = no hubo modal.
+        kq = self._handle_conversational_kq(job_id=job_id, title=title, company=company)
+        if kq is False:
+            return False
+
         if self._check_for_unsupported_question_modal(job_id=job_id, title=title):
             return False
 
@@ -757,6 +763,11 @@ class BotOCC(BotBase):
 
         if self._check_for_unsupported_question_modal(job_id=job_id, title=title):
             return False
+
+        # Tras contestar preguntas, OCC envía la postulación solo (SendApply):
+        # confirmar antes de buscar un botón de envío que ya no existe.
+        if kq and self._wait_applied(job_id, timeout=10):
+            return self._register_application(title, company, keyword)
 
         # CV upload (opcional según configuración de la vacante)
         try:
@@ -802,6 +813,9 @@ class BotOCC(BotBase):
             take_screenshot(self.driver, f"occ_submit_unconfirmed_{job_id or 'unk'}")
             return False
 
+        return self._register_application(title, company, keyword)
+
+    def _register_application(self, title, company, keyword):
         print(f"[{self.sitio}] Postulacion enviada.")
         self._mark_applied_signature(title, company)
         if self.postulaciones_csv and not self.dry_run:
@@ -815,6 +829,191 @@ class BotOCC(BotBase):
             )
         return True
 
+    def _wait_applied(self, job_id, timeout=10) -> bool:
+        """Espera a que OCC marque la vacante como postulada (botón del panel o card)."""
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                t = self.driver.execute_script(
+                    "const b=document.querySelector('#job-detail-container [apply-btn]');"
+                    "return b ? (b.innerText||'').toLowerCase() : '';"
+                ) or ""
+                if "postulaste" in t or "postulado" in t:
+                    return True
+            except Exception:
+                pass
+            if job_id and self._job_marked_as_applied(job_id):
+                return True
+            time.sleep(0.8)
+        return False
+
+    # ─────────────────────────────────────────────
+    # PREGUNTAS FILTRO (modal conversacional #kq-conversational, DOM 2026-12)
+    #   [data-kq-conversational][data-kq-question-id]  una pregunta (data-kq-type open|closed)
+    #   [data-kq-typing][data-full-text]                texto de la pregunta (se "teclea" animado)
+    #   [data-kq-option] > [data-kq-option-text]        opciones de una pregunta cerrada
+    #   textarea#user_answer + [data-kq-send]           respuesta abierta
+    #   [data-action=submit] / [data-action=close]      enviar / cerrar
+    # ─────────────────────────────────────────────
+
+    KQ_SEL = "#kq-conversational, [data-kq-variant]"
+
+    def _kq_visible(self) -> bool:
+        try:
+            return bool(self.driver.execute_script(
+                "const k=document.querySelector(arguments[0]); return !!(k && k.offsetParent);", self.KQ_SEL
+            ))
+        except Exception:
+            return False
+
+    def _kq_close(self):
+        try:
+            self.driver.execute_script(
+                "const b=document.querySelector('#kq-conversational [data-action=close], [data-kq-variant] [data-action=close]');"
+                "if (b) b.click();"
+            )
+        except Exception:
+            pass
+        get_random_delay(0.8, 1.2)
+
+    def _handle_conversational_kq(self, job_id=None, title="", company=""):
+        """
+        None  = no apareció el modal de preguntas.
+        True  = todas contestadas y enviadas.
+        False = alguna sin respuesta honesta o error: se cierra el modal sin enviar.
+        Todas las respuestas se calculan ANTES de contestar la primera, para no
+        dejar postulaciones a medias.
+        """
+        end = time.time() + 8
+        while time.time() < end and not self._kq_visible():
+            if self._job_marked_as_applied(job_id) if job_id else False:
+                return None
+            time.sleep(0.5)
+        if not self._kq_visible():
+            return None
+
+        questions = self.driver.execute_script("""
+            const root = document.querySelector(arguments[0]);
+            return [...root.querySelectorAll('[data-kq-conversational][data-kq-question-id]')].map(q => ({
+                id: q.getAttribute('data-kq-question-id'),
+                type: q.getAttribute('data-kq-type'),
+                text: (q.querySelector('[data-kq-typing]') || {}).getAttribute
+                      ? q.querySelector('[data-kq-typing]').getAttribute('data-full-text') : '',
+                options: [...q.querySelectorAll('[data-kq-option]')].map(o => {
+                    const t = o.querySelector('[data-kq-option-text]');
+                    return { id: o.getAttribute('data-kq-option'), text: ((t || o).innerText || '').trim() };
+                }),
+            }));
+        """, self.KQ_SEL) or []
+        print(f"[{self.sitio}] Preguntas del reclutador: {len(questions)}")
+
+        if not self.answerer.enabled or not questions:
+            print(f"[{self.sitio}] Respuestas automáticas desactivadas o sin preguntas legibles; se omite.")
+            self._kq_close()
+            return False
+
+        plan = []
+        for q in questions:
+            opts = [o["text"] for o in q["options"]] if q["type"] == "closed" else None
+            ans = self.answerer.answer(q["text"] or "", opts)
+            if ans is None or (q["type"] == "closed" and ans.option_index is None) or (q["type"] != "closed" and not ans.text):
+                print(f"[{self.sitio}]   Sin respuesta para: {q['text']} — se omite la vacante.")
+                log_answer(self.answerer.pending_csv, self.sitio, title, company, q["text"], opts, None)
+                self._kq_close()
+                return False
+            plan.append((q, ans))
+
+        for q, ans in plan:
+            print(f"[{self.sitio}]   P: {q['text']}")
+            print(f"[{self.sitio}]   R: {ans.text}")
+            if not self._kq_answer_one(q, ans):
+                print(f"[{self.sitio}]   No se pudo contestar en el modal; se cierra sin enviar.")
+                take_screenshot(self.driver, f"occ_kq_fail_{job_id or 'unk'}")
+                self._kq_close()
+                return False
+            if not self.dry_run:
+                log_answer(self.answerer.log_csv, self.sitio, title, company, q["text"],
+                           [o["text"] for o in q["options"]] or None, ans)
+            get_random_delay(0.6, 1.2)
+
+        # Botón final "Enviar" (si aparece); si no, OCC completa solo al contestar la última.
+        end = time.time() + 10
+        while time.time() < end and self._kq_visible():
+            clicked = self.driver.execute_script("""
+                const b = document.querySelector('#kq-conversational [data-action=submit], [data-kq-variant] [data-action=submit]');
+                if (b && !b.hidden && !b.disabled && b.offsetParent) { b.click(); return true; }
+                return false;
+            """)
+            if clicked:
+                get_random_delay(1.5, 2.5)
+                break
+            time.sleep(0.5)
+
+        end = time.time() + 15
+        while time.time() < end and self._kq_visible():
+            time.sleep(0.5)
+        if self._kq_visible():
+            print(f"[{self.sitio}] El modal de preguntas no se cerró tras enviar.")
+            take_screenshot(self.driver, f"occ_kq_stuck_{job_id or 'unk'}")
+            self._kq_close()
+            return False
+        print(f"[{self.sitio}] Preguntas contestadas.")
+        return True
+
+    def _kq_answer_one(self, q, ans) -> bool:
+        qsel = f"[data-kq-question-id='{q['id']}']"
+        # Esperar a que la pregunta esté visible y terminada de "teclear"
+        end = time.time() + 15
+        ready = False
+        while time.time() < end:
+            ready = self.driver.execute_script("""
+                const q = document.querySelector(arguments[0]);
+                if (!q || q.hidden) return false;
+                const t = q.querySelector('[data-kq-typing]');
+                const done = !t || (t.innerText || '').trim() === (t.getAttribute('data-full-text') || '').trim();
+                if (!done) return false;
+                if (arguments[1] === 'closed') {
+                    const g = q.querySelector('[data-kq-options]');
+                    return !!(g && !g.hidden && g.offsetParent);
+                }
+                const ta = document.querySelector('#user_answer');
+                return !!(ta && ta.offsetParent);
+            """, qsel, q["type"])
+            if ready:
+                break
+            time.sleep(0.4)
+        if not ready:
+            return False
+
+        if q["type"] == "closed":
+            opt_id = q["options"][ans.option_index]["id"]
+            el = self.driver.find_element(By.CSS_SELECTOR, f"{qsel} [data-kq-option='{opt_id}']")
+            self.driver.execute_script("arguments[0].scrollIntoView({block:'center'});", el)
+            get_random_delay(0.3, 0.6)
+            el.click()
+        else:
+            ta = self.driver.find_element(By.CSS_SELECTOR, "#user_answer")
+            ta.click()
+            ta.send_keys(Keys.COMMAND, "a")
+            ta.send_keys(Keys.BACKSPACE)
+            ta.send_keys(ans.text[:500])
+            get_random_delay(0.4, 0.8)
+            self.driver.find_element(By.CSS_SELECTOR, "[data-kq-send]").click()
+
+        # Confirmar que quedó registrada (aparece la burbuja con la respuesta)
+        end = time.time() + 10
+        while time.time() < end:
+            ok = self.driver.execute_script("""
+                const q = document.querySelector(arguments[0]);
+                if (!q) return true;   // el modal pudo cerrarse al completar la última
+                const b = q.querySelector('[data-kq-answer-bubble]');
+                return !!(b && !b.hidden);
+            """, qsel)
+            if ok:
+                return True
+            time.sleep(0.4)
+        return False
+
     def _find_submit(self):
         xpaths = [
             "//button[not(@disabled) and @type='submit']",
@@ -825,7 +1024,7 @@ class BotOCC(BotBase):
         for xp in xpaths:
             try:
                 return self.driver.find_element(By.XPATH, xp)
-            except:
+            except Exception:
                 continue
         return None
 
