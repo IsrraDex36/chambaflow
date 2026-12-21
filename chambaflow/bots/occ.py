@@ -370,7 +370,7 @@ class BotOCC(BotBase):
     def _count_cards(self):
         try:
             return len(self.driver.find_elements(By.CSS_SELECTOR, CARD_SEL))
-        except:
+        except Exception:
             return 0
 
     # ─────────────────────────────────────────────
@@ -656,7 +656,7 @@ class BotOCC(BotBase):
         try:
             btn = self.driver.find_element(By.CSS_SELECTOR, "[apply-btn]")
             return btn.is_displayed()
-        except:
+        except Exception:
             pass
         try:
             btns = self.driver.find_elements(
@@ -664,7 +664,7 @@ class BotOCC(BotBase):
                 "//*[self::button or self::a][contains(normalize-space(.), 'Postularme')]"
             )
             return any(b.is_displayed() for b in btns)
-        except:
+        except Exception:
             return False
 
     def _get_panel_title(self):
@@ -695,7 +695,7 @@ class BotOCC(BotBase):
     def _on_search_page(self):
         try:
             return len(self.driver.find_elements(By.CSS_SELECTOR, CARD_SEL)) > 0
-        except:
+        except Exception:
             return False
 
     def _safe_get(self, url, retries=2):
@@ -1058,7 +1058,7 @@ class BotOCC(BotBase):
         for xp in xpaths:
             try:
                 return self.driver.find_element(By.XPATH, xp)
-            except:
+            except Exception:
                 continue
         return None
 

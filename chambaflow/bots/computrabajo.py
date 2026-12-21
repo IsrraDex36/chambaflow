@@ -228,7 +228,7 @@ class BotComputrabajo(BotBase, WizardApplyMixin):
     def _count_cards(self):
         try:
             return len(self.driver.find_elements(By.CSS_SELECTOR, CARD_SEL))
-        except:
+        except Exception:
             return 0
 
     # ─────────────────────────────────────────────
@@ -462,7 +462,7 @@ class BotComputrabajo(BotBase, WizardApplyMixin):
                 By.CSS_SELECTOR, APPLY_BTN_SEL
             )
             return any(b.is_displayed() for b in btns)
-        except:
+        except Exception:
             return False
 
     def _get_apply_url(self):
@@ -586,7 +586,7 @@ class BotComputrabajo(BotBase, WizardApplyMixin):
                 return false;
             """, DETAIL_SEL)
             return bool(result)
-        except:
+        except Exception:
             return False
 
     # ─────────────────────────────────────────────
@@ -926,6 +926,6 @@ class BotComputrabajo(BotBase, WizardApplyMixin):
             return any(s in page_text for s in signals) or (
                 "success" in url or "gracias" in url
             )
-        except:
+        except Exception:
             return False
 
