@@ -235,6 +235,25 @@ def run_once(config_path, sitios_override=None, dry_run=False, keyword_override=
         debugger_address=debugger_address
     )
 
+    keyword_slots = 0
+
+    def _persist_state():
+        """Escribe run_state (offset de rotación + firmas de dedupe de OCC).
+        Devuelve el nuevo offset si se actualizó la rotación, si no None."""
+        if not state_file:
+            return None
+        new_offset = None
+        if rotate_keywords and keywords and not keyword_override:
+            new_offset = (keyword_offset + keyword_slots) % len(keywords)
+            run_state['keyword_offset'] = new_offset
+            if reset_rotation_daily:
+                run_state['rotation_date'] = today_str
+        try:
+            save_run_state(state_file, run_state)
+        except OSError as e:
+            print(f"⚠ No se pudo guardar el estado en '{state_file}': {e}")
+        return new_offset
+
     try:
         bots = []
         if 'occ' in sitios:
@@ -287,7 +306,6 @@ def run_once(config_path, sitios_override=None, dry_run=False, keyword_override=
             kw_list = rotate_keyword_list(keywords, keyword_offset)
         else:
             kw_list = list(keywords)
-        keyword_slots = 0
 
         if keyword_override:
             print(f"Búsqueda forzada por --keyword: {keyword_override}")
@@ -316,6 +334,10 @@ def run_once(config_path, sitios_override=None, dry_run=False, keyword_override=
                     keyword, cv_path, remaining_quota - total_aplicaciones
                 )
                 total_aplicaciones += apps
+                # Guardado incremental: si la corrida muere en la siguiente
+                # keyword, ya quedan persistidas las firmas de dedupe de OCC
+                # y el avance de rotación hasta aquí.
+                _persist_state()
 
                 if dry_run and apps > 0:
                     for i in range(apps):
@@ -330,17 +352,12 @@ def run_once(config_path, sitios_override=None, dry_run=False, keyword_override=
             if remaining_quota <= 0 or total_aplicaciones >= remaining_quota:
                 break
 
-        if state_file:
-            if rotate_keywords and keywords and not keyword_override:
-                new_offset = (keyword_offset + keyword_slots) % len(keywords)
-                run_state['keyword_offset'] = new_offset
-                if reset_rotation_daily:
-                    run_state['rotation_date'] = today_str
-                if keyword_slots > 0:
-                    print(f"Rotación guardada: próximo inicio en offset {new_offset}.")
-            save_run_state(state_file, run_state)
-
     finally:
+        # En finally (no solo al terminar bien): un error o Ctrl+C a la mitad
+        # ya no pierde las firmas de dedupe de OCC ni el offset de rotación.
+        new_offset = _persist_state()
+        if new_offset is not None and keyword_slots > 0:
+            print(f"Rotación guardada: próximo inicio en offset {new_offset}.")
         driver.quit()
         print("Driver cerrado.")
 

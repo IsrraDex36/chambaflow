@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import csv
 import os
+import tempfile
 from datetime import datetime
 from typing import Any
 
@@ -70,8 +71,25 @@ def save_run_state(path: str, state: dict) -> None:
     d = os.path.dirname(abs_path)
     if d:
         os.makedirs(d, exist_ok=True)
-    with open(abs_path, "w", encoding="utf-8") as f:
-        yaml.safe_dump(state, f, allow_unicode=True, default_flow_style=False)
+    # Escritura atómica: se escribe a un temporal en la misma carpeta y luego
+    # os.replace() lo pone en su lugar. Si el proceso muere a la mitad, el
+    # archivo anterior queda intacto en vez de un YAML truncado (que
+    # load_run_state leería como {} y perdería las firmas de dedupe de OCC).
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=".chambaflow_state_", suffix=".tmp", dir=d or None
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            yaml.safe_dump(state, f, allow_unicode=True, default_flow_style=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, abs_path)
+    except BaseException:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def count_postulaciones_hoy(
